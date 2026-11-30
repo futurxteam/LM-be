@@ -162,6 +162,57 @@ async function resolveFormCampaigns({ forms, token, pageToken, graphVersion = 'v
     }
   }
 
+  const addCampaignLink = (fid, { campaignId = '', campaignName = '', campaignStatus = '', adName = '', isAdActive = false, isCampaignActive = false }) => {
+    const cleanName = String(campaignName || '').trim()
+    if (!fid || !cleanName) return false
+
+    const existing = formCampaignMap.get(fid)
+    if (!existing) {
+      formCampaignMap.set(fid, {
+        campaignId: String(campaignId || ''),
+        campaignName: cleanName,
+        campaignStatus: String(campaignStatus || ''),
+        adName: String(adName || '').trim(),
+        linkedCampaigns: [
+          {
+            campaignId: String(campaignId || ''),
+            campaignName: cleanName,
+            campaignStatus: String(campaignStatus || ''),
+          },
+        ],
+        _isAdActive: isAdActive,
+        _isCampaignActive: isCampaignActive,
+      })
+      return true
+    }
+
+    // Add or update in linkedCampaigns array so shared forms appear under EVERY campaign using them
+    const lcMatch = existing.linkedCampaigns.find(
+      c => c.campaignName.toLowerCase() === cleanName.toLowerCase()
+    )
+    if (!lcMatch) {
+      existing.linkedCampaigns.push({
+        campaignId: String(campaignId || ''),
+        campaignName: cleanName,
+        campaignStatus: String(campaignStatus || ''),
+      })
+    } else if (String(campaignStatus || '').toUpperCase() === 'ACTIVE' && lcMatch.campaignStatus !== 'ACTIVE') {
+      lcMatch.campaignStatus = 'ACTIVE'
+      if (campaignId) lcMatch.campaignId = String(campaignId)
+    }
+
+    // Promote ACTIVE campaign to primary campaignName if current primary isn't active
+    if ((!existing._isAdActive && isAdActive) || (!existing._isCampaignActive && isCampaignActive)) {
+      existing.campaignId = String(campaignId || '')
+      existing.campaignName = cleanName
+      existing.campaignStatus = String(campaignStatus || '')
+      existing.adName = String(adName || '').trim()
+      existing._isAdActive = isAdActive
+      existing._isCampaignActive = isCampaignActive
+    }
+    return false
+  }
+
   if (actId && token) {
     try {
       let nextUrl = `https://graph.facebook.com/${graphVersion}/${actId}/ads`
@@ -188,23 +239,15 @@ async function resolveFormCampaigns({ forms, token, pageToken, graphVersion = 'v
           const isCampaignActive = campStatus === 'ACTIVE'
           const isAdActive = isCampaignActive && adStatus === 'ACTIVE'
 
-          const existing = formCampaignMap.get(fid)
-          const shouldReplace =
-            !existing ||
-            (!existing._isAdActive && isAdActive) ||
-            (!existing._isCampaignActive && isCampaignActive)
-
-          if (shouldReplace) {
-            if (!existing) adAccountMappedCount += 1
-            formCampaignMap.set(fid, {
-              campaignId: String(ad.campaign?.id || ''),
-              campaignName: campName,
-              campaignStatus: campStatus,
-              adName: String(ad.name || '').trim(),
-              _isAdActive: isAdActive,
-              _isCampaignActive: isCampaignActive,
-            })
-          }
+          const isNew = addCampaignLink(fid, {
+            campaignId: ad.campaign?.id,
+            campaignName: campName,
+            campaignStatus: campStatus,
+            adName: ad.name,
+            isAdActive,
+            isCampaignActive,
+          })
+          if (isNew) adAccountMappedCount += 1
         }
         nextUrl = adsRes.data?.paging?.next || ''
         pageCount += 1
@@ -215,9 +258,9 @@ async function resolveFormCampaigns({ forms, token, pageToken, graphVersion = 'v
     }
   }
 
-  // Tier 2: Latest leads from Meta Graph API for unmapped forms with >= 1 submission (does NOT import into CRM pool!)
+  // Tier 2: Latest leads from Meta Graph API for unmapped forms (or to discover additional shared campaigns)
   const formsNeedingLeadLookup = forms.filter(
-    f => !formCampaignMap.has(String(f.formId)) && Number(f.leadsCount || 0) > 0
+    f => Number(f.leadsCount || 0) > 0 && (!actId || !formCampaignMap.has(String(f.formId)))
   )
   const BATCH_SIZE = 8
   for (let i = 0; i < formsNeedingLeadLookup.length; i += BATCH_SIZE) {
@@ -228,7 +271,7 @@ async function resolveFormCampaigns({ forms, token, pageToken, graphVersion = 'v
           params: {
             access_token: effectivePageToken,
             fields: 'id,campaign_name,ad_name,adset_name,is_organic',
-            limit: 5,
+            limit: 25,
           },
           timeout: 8000,
         })
@@ -244,16 +287,15 @@ async function resolveFormCampaigns({ forms, token, pageToken, graphVersion = 'v
         return
       }
       const leads = result.value?.data?.data || []
-      const leadWithCampaign = leads.find(l => l?.campaign_name && String(l.campaign_name).trim())
-      if (leadWithCampaign) {
-        const fid = String(batch[idx].formId)
-        leadLookupMappedCount += 1
-        formCampaignMap.set(fid, {
-          campaignId: '',
-          campaignName: String(leadWithCampaign.campaign_name).trim(),
-          campaignStatus: '',
-          adName: String(leadWithCampaign.ad_name || '').trim(),
-        })
+      const fid = String(batch[idx].formId)
+      for (const l of leads) {
+        if (l?.campaign_name && String(l.campaign_name).trim()) {
+          const isNew = addCampaignLink(fid, {
+            campaignName: String(l.campaign_name).trim(),
+            adName: String(l.ad_name || '').trim(),
+          })
+          if (isNew) leadLookupMappedCount += 1
+        }
       }
     })
   }
@@ -483,6 +525,7 @@ export const fetchPageForms = async (req, res) => {
         campaignId: existing?.campaignId || '',
         campaignName: existing?.campaignName || '',
         campaignStatus: existing?.campaignStatus || '',
+        linkedCampaigns: Array.isArray(existing?.linkedCampaigns) ? existing.linkedCampaigns : [],
         adName: existing?.adName || '',
       }
     })
@@ -510,6 +553,10 @@ export const fetchPageForms = async (req, res) => {
         campaignId: resolved.campaignId || f.campaignId || '',
         campaignName: resolved.campaignName || f.campaignName || '',
         campaignStatus: resolved.campaignStatus || f.campaignStatus || '',
+        linkedCampaigns:
+          Array.isArray(resolved.linkedCampaigns) && resolved.linkedCampaigns.length > 0
+            ? resolved.linkedCampaigns
+            : f.linkedCampaigns || [],
         adName: resolved.adName || f.adName || '',
       }
     })
@@ -602,6 +649,10 @@ export const saveSelectedForms = async (req, res) => {
         campaignId: f.campaignId || existing?.campaignId || '',
         campaignName: f.campaignName || existing?.campaignName || '',
         campaignStatus: f.campaignStatus || existing?.campaignStatus || '',
+        linkedCampaigns:
+          Array.isArray(f.linkedCampaigns) && f.linkedCampaigns.length > 0
+            ? f.linkedCampaigns
+            : existing?.linkedCampaigns || [],
         adName: f.adName || existing?.adName || '',
         status: f.status || 'ACTIVE',
         active: isNowActive,

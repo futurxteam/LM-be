@@ -7,6 +7,14 @@ const selectedFormSchema = new mongoose.Schema(
     campaignId: { type: String, default: '' },
     campaignName: { type: String, default: '' },
     campaignStatus: { type: String, default: '' },
+    linkedCampaigns: [
+      {
+        campaignId: { type: String, default: '' },
+        campaignName: { type: String, default: '' },
+        campaignStatus: { type: String, default: '' },
+        _id: false,
+      },
+    ],
     adName: { type: String, default: '' },
     status: { type: String, default: 'ACTIVE' },
     active: { type: Boolean, default: true },
