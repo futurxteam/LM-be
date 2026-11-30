@@ -137,8 +137,31 @@ async function resolveFormCampaigns({ forms, token, pageToken, graphVersion = 'v
 
   const effectivePageToken = pageToken || token
 
-  // Tier 1: Ad Account Marketing API (optional, works when token is User/System token with ads_read + adAccountId is set)
-  const actId = normalizeAdAccountId(adAccountId)
+  // Tier 1: Ad Account Marketing API (works when token is User/System token with ads_read)
+  // Auto-discovers Ad Account ID via /me/adaccounts if adAccountId is not explicitly configured!
+  let actId = normalizeAdAccountId(adAccountId)
+  if (!actId && token) {
+    try {
+      const accRes = await axios.get(`https://graph.facebook.com/${graphVersion}/me/adaccounts`, {
+        params: {
+          access_token: token,
+          fields: 'id,name,account_status',
+          limit: 10,
+        },
+        timeout: 8000,
+      })
+      const accounts = accRes.data?.data || []
+      // Prefer active ad account (account_status === 1)
+      const bestAcc = accounts.find(a => a.account_status === 1) || accounts[0]
+      if (bestAcc?.id) {
+        actId = normalizeAdAccountId(bestAcc.id)
+        console.log(`[Meta Ads API] Auto-discovered Ad Account: ${bestAcc.name || actId} (${actId})`)
+      }
+    } catch (autoErr) {
+      // Page token won't support /me/adaccounts; silently continue to Tier 2
+    }
+  }
+
   if (actId && token) {
     try {
       let nextUrl = `https://graph.facebook.com/${graphVersion}/${actId}/ads`
@@ -149,7 +172,7 @@ async function resolveFormCampaigns({ forms, token, pageToken, graphVersion = 'v
       }
       let pageCount = 0
 
-      while (nextUrl && pageCount < 3) {
+      while (nextUrl && pageCount < 10) {
         const adsRes = await axios.get(nextUrl, {
           params: pageCount === 0 ? params : undefined,
           timeout: 12000,
@@ -162,17 +185,24 @@ async function resolveFormCampaigns({ forms, token, pageToken, graphVersion = 'v
 
           const campStatus = String(ad.campaign?.effective_status || ad.campaign?.status || '').toUpperCase()
           const adStatus = String(ad.effective_status || ad.status || '').toUpperCase()
-          const isActive = campStatus === 'ACTIVE' && adStatus === 'ACTIVE'
+          const isCampaignActive = campStatus === 'ACTIVE'
+          const isAdActive = isCampaignActive && adStatus === 'ACTIVE'
 
           const existing = formCampaignMap.get(fid)
-          if (!existing || (!existing._isActive && isActive)) {
+          const shouldReplace =
+            !existing ||
+            (!existing._isAdActive && isAdActive) ||
+            (!existing._isCampaignActive && isCampaignActive)
+
+          if (shouldReplace) {
             if (!existing) adAccountMappedCount += 1
             formCampaignMap.set(fid, {
               campaignId: String(ad.campaign?.id || ''),
               campaignName: campName,
               campaignStatus: campStatus,
               adName: String(ad.name || '').trim(),
-              _isActive: isActive,
+              _isAdActive: isAdActive,
+              _isCampaignActive: isCampaignActive,
             })
           }
         }
