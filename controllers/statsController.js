@@ -136,6 +136,24 @@ export const getStats = async (req, res) => {
         const totalAttempts = attemptsAgg[0]?.totalAttempts || 0
         const avgAttempts = repAssigned > 0 ? (totalAttempts / repAssigned).toFixed(1) : 0
 
+        const admissionAgg = await Lead.aggregate([
+          {
+            $match: {
+              'assignedTo.repId': repId,
+              leadStatus: { $in: ['CONVERTED BUSINESS', 'ONBOARDED BUSINESS'] },
+            },
+          },
+          {
+            $group: {
+              _id: null,
+              admissionCount: { $sum: 1 },
+              admissionTurnover: { $sum: { $ifNull: ['$courseFees', 0] } },
+              admissionRevenue: { $sum: { $ifNull: ['$paidAmount', 0] } },
+            },
+          },
+        ])
+        const adm = admissionAgg[0] || { admissionCount: 0, admissionTurnover: 0, admissionRevenue: 0 }
+
         return {
           id: rep._id.toString(),
           name: rep.name,
@@ -148,6 +166,9 @@ export const getStats = async (req, res) => {
           enrolledCount: repEnrolled,
           contactRate: repAssigned > 0 ? Math.round((repContacted / repAssigned) * 100) : 0,
           avgCallAttempts: Number(avgAttempts),
+          admissionCount: adm.admissionCount || 0,
+          admissionTurnover: adm.admissionTurnover || 0,
+          admissionRevenue: adm.admissionRevenue || 0,
         }
       })
     )
@@ -292,6 +313,29 @@ export const getStats = async (req, res) => {
           onboardedCount: { $sum: { $cond: [{ $eq: ['$leadStatus', 'ONBOARDED BUSINESS'] }, 1, 0] } },
           businessTurnover: { $sum: { $ifNull: ['$courseFees', 0] } },
           salesRevenue: { $sum: { $ifNull: ['$paidAmount', 0] } },
+          admissionCount: {
+            $sum: {
+              $cond: [{ $in: ['$leadStatus', ['CONVERTED BUSINESS', 'ONBOARDED BUSINESS']] }, 1, 0],
+            },
+          },
+          admissionTurnover: {
+            $sum: {
+              $cond: [
+                { $in: ['$leadStatus', ['CONVERTED BUSINESS', 'ONBOARDED BUSINESS']] },
+                { $ifNull: ['$courseFees', 0] },
+                0,
+              ],
+            },
+          },
+          admissionRevenue: {
+            $sum: {
+              $cond: [
+                { $in: ['$leadStatus', ['CONVERTED BUSINESS', 'ONBOARDED BUSINESS']] },
+                { $ifNull: ['$paidAmount', 0] },
+                0,
+              ],
+            },
+          },
         },
       },
     ])
@@ -301,6 +345,9 @@ export const getStats = async (req, res) => {
       onboardedCount: 0,
       businessTurnover: 0,
       salesRevenue: 0,
+      admissionCount: 0,
+      admissionTurnover: 0,
+      admissionRevenue: 0,
     }
 
     res.status(200).json({
@@ -318,6 +365,9 @@ export const getStats = async (req, res) => {
       onboardedCount: bizSummary.onboardedCount,
       businessTurnover: bizSummary.businessTurnover,
       salesRevenue: bizSummary.salesRevenue,
+      admissionCount: bizSummary.admissionCount || 0,
+      admissionTurnover: bizSummary.admissionTurnover || 0,
+      admissionRevenue: bizSummary.admissionRevenue || 0,
       successStatusReport,
       stageReport,
       repsReport,
@@ -731,6 +781,12 @@ export const getAdvancedReports = async (req, res) => {
       const paidCollection = repLeads
         .filter(l => BUSINESS_STATUSES.includes(l.leadStatus))
         .reduce((sum, l) => sum + (Number(l.paidAmount) || 0), 0)
+      const admissionLeads = repLeads.filter(l =>
+        ['CONVERTED BUSINESS', 'ONBOARDED BUSINESS'].includes(l.leadStatus)
+      )
+      const admissionCount = admissionLeads.length
+      const admissionTurnover = admissionLeads.reduce((sum, l) => sum + (Number(l.courseFees) || 0), 0)
+      const admissionRevenue = admissionLeads.reduce((sum, l) => sum + (Number(l.paidAmount) || 0), 0)
 
       return {
         id: repIdStr,
@@ -752,6 +808,10 @@ export const getAdvancedReports = async (req, res) => {
         businessValue,
         paidCollection,
         pendingBalance: Math.max(0, businessValue - paidCollection),
+        admissionCount,
+        admissionTurnover,
+        admissionRevenue,
+        admissionPending: Math.max(0, admissionTurnover - admissionRevenue),
         conversionRate:
           repLeads.length > 0 ? Math.round(((converted + onboarded) / repLeads.length) * 100) : 0,
       }
@@ -898,6 +958,22 @@ export const getAdvancedReports = async (req, res) => {
         totalPendingBalance: Math.max(0, totalBusinessValue - totalPaidAmount),
         collectionRate:
           totalBusinessValue > 0 ? Math.round((totalPaidAmount / totalBusinessValue) * 100) : 0,
+        admissionCount:
+          (milestoneFinance['CONVERTED BUSINESS']?.count || 0) +
+          (milestoneFinance['ONBOARDED BUSINESS']?.count || 0),
+        admissionTurnover:
+          (milestoneFinance['CONVERTED BUSINESS']?.businessValue || 0) +
+          (milestoneFinance['ONBOARDED BUSINESS']?.businessValue || 0),
+        admissionRevenue:
+          (milestoneFinance['CONVERTED BUSINESS']?.paidAmount || 0) +
+          (milestoneFinance['ONBOARDED BUSINESS']?.paidAmount || 0),
+        admissionPending: Math.max(
+          0,
+          (milestoneFinance['CONVERTED BUSINESS']?.businessValue || 0) +
+            (milestoneFinance['ONBOARDED BUSINESS']?.businessValue || 0) -
+            ((milestoneFinance['CONVERTED BUSINESS']?.paidAmount || 0) +
+              (milestoneFinance['ONBOARDED BUSINESS']?.paidAmount || 0))
+        ),
         byMilestone: Object.values(milestoneFinance).map(m => ({
           ...m,
           pendingBalance: Math.max(0, m.businessValue - m.paidAmount),
@@ -1086,6 +1162,9 @@ export const getFrdReports = async (req, res) => {
       onboardedCount: 0,
       onboardedTurnover: 0,
       onboardedRevenue: 0,
+      admissionCount: 0,
+      admissionTurnover: 0,
+      admissionRevenue: 0,
       overpaidCount: 0,
     }
 
@@ -1110,6 +1189,11 @@ export const getFrdReports = async (req, res) => {
       const qLeads = userLeads.filter(l => hasReachedMilestone(l, 'QUALIFIED BUSINESS'))
       const cLeads = userLeads.filter(l => hasReachedMilestone(l, 'CONVERTED BUSINESS'))
       const oLeads = userLeads.filter(l => hasReachedMilestone(l, 'ONBOARDED BUSINESS'))
+      const admLeads = userLeads.filter(
+        l =>
+          hasReachedMilestone(l, 'CONVERTED BUSINESS') ||
+          hasReachedMilestone(l, 'ONBOARDED BUSINESS')
+      )
 
       const sumFees = arr => arr.reduce((s, l) => s + (Number(l.courseFees) || 0), 0)
       const sumPaid = arr => arr.reduce((s, l) => s + (Number(l.paidAmount) || 0), 0)
@@ -1120,6 +1204,8 @@ export const getFrdReports = async (req, res) => {
       const cRevenue = sumPaid(cLeads)
       const oTurnover = sumFees(oLeads)
       const oRevenue = sumPaid(oLeads)
+      const admTurnover = sumFees(admLeads)
+      const admRevenue = sumPaid(admLeads)
 
       kpiTotals.aggregateBusinessCount += aggCount
       kpiTotals.aggregateTurnover += aggTurnover
@@ -1133,6 +1219,9 @@ export const getFrdReports = async (req, res) => {
       kpiTotals.onboardedCount += oLeads.length
       kpiTotals.onboardedTurnover += oTurnover
       kpiTotals.onboardedRevenue += oRevenue
+      kpiTotals.admissionCount += admLeads.length
+      kpiTotals.admissionTurnover += admTurnover
+      kpiTotals.admissionRevenue += admRevenue
       kpiTotals.overpaidCount += userLeads.filter(l => l.overpaidFlag).length
 
       businessReport.push({
@@ -1153,6 +1242,10 @@ export const getFrdReports = async (req, res) => {
         onboardedCount: oLeads.length,
         onboardedTurnover: oTurnover,
         onboardedSalesRevenue: oRevenue,
+        admissionCount: admLeads.length,
+        admissionTurnover: admTurnover,
+        admissionSalesRevenue: admRevenue,
+        admissionPending: Math.max(0, admTurnover - admRevenue),
       })
 
       conversionReport.push({
@@ -2251,6 +2344,282 @@ export const getOvertimeReport = async (req, res) => {
       bySalesRep,
       leadLog: leadLog.slice(0, 200),
       poolAfterHoursLeads: poolAfterHoursLeads.slice(0, 100).map(l => ({ ...l, id: l._id.toString() })),
+    })
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message })
+  }
+}
+
+// -------------------------------------------------------------
+// GET /api/stats/admission-revenue - Sales Advisor Admission Revenue Report
+// Admission Revenue = CONVERTED BUSINESS + ONBOARDED BUSINESS (unique assigned leads)
+// Scoped by role: Admin (all), Group Manager (their group), Sales Advisor (self)
+// -------------------------------------------------------------
+export const getAdmissionRevenueReport = async (req, res) => {
+  try {
+    const reqUser = req.user || {}
+    const isAdmin = reqUser.role === 'admin'
+    const isManager = !isAdmin && (reqUser.role === 'manager' || reqUser.isGroupManager)
+    const {
+      period = 'till_date',
+      fromDate = '',
+      toDate = '',
+      repId = 'All',
+      groupId = 'All',
+      programName = 'All',
+      source = 'All',
+    } = req.query
+
+    const [allRepsRaw, allGroupsRaw, crmSettings] = await Promise.all([
+      User.find({ role: { $in: ['sales', 'manager'] }, receiveLeads: { $ne: false } })
+        .select('name email role title active groupId')
+        .sort({ name: 1 })
+        .lean(),
+      CounselorGroup.find().populate('managerId', 'name email').lean(),
+      getOrCreateCrmSettings(),
+    ])
+    const campaignMappings = crmSettings?.campaignSourceMappings || []
+
+    let allowedRepIds = null
+    let allowedGroupIds = null
+    if (isManager) {
+      const scope = await resolveManagerReportScope(reqUser)
+      allowedRepIds = scope.allowedRepIds || [String(reqUser._id)]
+      allowedGroupIds = scope.allowedGroupIds || []
+    } else if (!isAdmin) {
+      allowedRepIds = [String(reqUser._id)]
+      allowedGroupIds = []
+    }
+
+    const visibleGroups = allowedGroupIds
+      ? allGroupsRaw.filter(g => allowedGroupIds.includes(g._id.toString()))
+      : allGroupsRaw
+
+    const repToGroupName = new Map()
+    const groupRepMap = new Map()
+    for (const g of allGroupsRaw) {
+      const gId = g._id.toString()
+      const ids = new Set((g.memberIds || []).map(m => String(m._id || m)))
+      if (g.managerId) ids.add(String(g.managerId._id || g.managerId))
+      groupRepMap.set(gId, ids)
+      ids.forEach(rid => repToGroupName.set(rid, g.name))
+    }
+
+    let scopedReps = allowedRepIds
+      ? allRepsRaw.filter(r => allowedRepIds.includes(r._id.toString()))
+      : allRepsRaw
+
+    if (groupId && groupId !== 'All' && (isAdmin || isManager)) {
+      const gSet = groupRepMap.get(String(groupId)) || new Set()
+      scopedReps = scopedReps.filter(r => gSet.has(r._id.toString()))
+    }
+    if (repId && repId !== 'All' && (isAdmin || isManager)) {
+      scopedReps = scopedReps.filter(r => r._id.toString() === String(repId))
+    }
+
+    const scopedRepIdList = scopedReps.map(r => r._id.toString())
+    const { start, end } = resolveReportDateWindow(period, fromDate, toDate)
+
+    const baseQuery = { assignmentStatus: 'ASSIGNED' }
+    if (scopedRepIdList.length > 0) {
+      baseQuery['assignedTo.repId'] = { $in: buildRepIdVariants(scopedRepIdList) }
+    } else if (!isAdmin || (repId && repId !== 'All') || (groupId && groupId !== 'All')) {
+      baseQuery['assignedTo.repId'] = { $in: [] }
+    }
+
+    const allAssignedLeads = await Lead.find(baseQuery)
+      .select(
+        'fullName phone email courseProgram businessProgramName leadSource platform campaignName leadStatus courseFees paidAmount assignedTo milestoneHistory createdTime createdAt updatedAt'
+      )
+      .sort({ updatedAt: -1, createdAt: -1 })
+      .lean()
+
+    const programSet = new Set()
+    const sourceSet = new Set()
+
+    const filteredLeads = []
+    for (const l of allAssignedLeads) {
+      const effProgram = l.businessProgramName || l.courseProgram || 'Not Specified'
+      const effSource = resolveLeadSource(l, campaignMappings)
+      programSet.add(effProgram)
+      sourceSet.add(effSource)
+
+      if (programName && programName !== 'All' && effProgram !== programName) continue
+      if (source && source !== 'All' && effSource !== source) continue
+
+      // Date filter uses milestone date for admission leads or assignedAt/createdTime
+      const refDateRaw =
+        l.leadStatus === 'ONBOARDED BUSINESS'
+          ? (l.milestoneHistory?.onboardedAt || l.updatedAt || l.assignedTo?.assignedAt || l.createdTime || l.createdAt)
+          : l.leadStatus === 'CONVERTED BUSINESS'
+            ? (l.milestoneHistory?.convertedAt || l.updatedAt || l.assignedTo?.assignedAt || l.createdTime || l.createdAt)
+            : (l.assignedTo?.assignedAt || l.createdTime || l.createdAt)
+      const refDate = refDateRaw ? new Date(refDateRaw) : null
+      if (start && (!refDate || refDate < start)) continue
+      if (end && (!refDate || refDate > end)) continue
+
+      filteredLeads.push({
+        ...l,
+        _effProgram: effProgram,
+        _effSource: effSource,
+        _refDate: refDate || new Date(),
+      })
+    }
+
+    const advisorMap = new Map()
+    for (const rep of scopedReps) {
+      const idStr = rep._id.toString()
+      advisorMap.set(idStr, {
+        repId: idStr,
+        name: rep.name,
+        title: rep.title || 'Admissions Counselor',
+        groupName: repToGroupName.get(idStr) || 'Ungrouped',
+        active: rep.active !== false,
+        totalAssigned: 0,
+        convertedCount: 0,
+        convertedTurnover: 0,
+        convertedRevenue: 0,
+        onboardedCount: 0,
+        onboardedTurnover: 0,
+        onboardedRevenue: 0,
+        admissionCount: 0,
+        admissionTurnover: 0,
+        admissionRevenue: 0,
+        leads: [],
+      })
+    }
+
+    const kpiTotals = {
+      totalAssigned: filteredLeads.length,
+      convertedCount: 0,
+      convertedTurnover: 0,
+      convertedRevenue: 0,
+      onboardedCount: 0,
+      onboardedTurnover: 0,
+      onboardedRevenue: 0,
+      admissionCount: 0,
+      admissionTurnover: 0,
+      admissionRevenue: 0,
+    }
+
+    const monthlyMap = new Map()
+
+    for (const l of filteredLeads) {
+      const rId = l.assignedTo?.repId ? String(l.assignedTo.repId) : ''
+      const stat = advisorMap.get(rId)
+      if (stat) stat.totalAssigned++
+
+      const st = l.leadStatus
+      if (st !== 'CONVERTED BUSINESS' && st !== 'ONBOARDED BUSINESS') continue
+
+      const fees = Number(l.courseFees) || 0
+      const paid = Number(l.paidAmount) || 0
+      const pending = Math.max(0, fees - paid)
+
+      kpiTotals.admissionCount++
+      kpiTotals.admissionTurnover += fees
+      kpiTotals.admissionRevenue += paid
+
+      if (st === 'CONVERTED BUSINESS') {
+        kpiTotals.convertedCount++
+        kpiTotals.convertedTurnover += fees
+        kpiTotals.convertedRevenue += paid
+      } else {
+        kpiTotals.onboardedCount++
+        kpiTotals.onboardedTurnover += fees
+        kpiTotals.onboardedRevenue += paid
+      }
+
+      const monthKey = `${l._refDate.getFullYear()}-${String(l._refDate.getMonth() + 1).padStart(2, '0')}`
+      if (!monthlyMap.has(monthKey)) {
+        monthlyMap.set(monthKey, {
+          month: monthKey,
+          convertedCount: 0,
+          onboardedCount: 0,
+          admissionCount: 0,
+          admissionTurnover: 0,
+          admissionRevenue: 0,
+        })
+      }
+      const mRow = monthlyMap.get(monthKey)
+      mRow.admissionCount++
+      mRow.admissionTurnover += fees
+      mRow.admissionRevenue += paid
+      if (st === 'CONVERTED BUSINESS') mRow.convertedCount++
+      else mRow.onboardedCount++
+
+      if (stat) {
+        stat.admissionCount++
+        stat.admissionTurnover += fees
+        stat.admissionRevenue += paid
+        if (st === 'CONVERTED BUSINESS') {
+          stat.convertedCount++
+          stat.convertedTurnover += fees
+          stat.convertedRevenue += paid
+        } else {
+          stat.onboardedCount++
+          stat.onboardedTurnover += fees
+          stat.onboardedRevenue += paid
+        }
+        stat.leads.push({
+          id: l._id.toString(),
+          fullName: l.fullName,
+          phone: l.phone || '',
+          email: l.email || '',
+          program: l._effProgram,
+          source: l._effSource,
+          leadStatus: st,
+          courseFees: fees,
+          paidAmount: paid,
+          pendingBalance: pending,
+          date: l._refDate,
+        })
+      }
+    }
+
+    const byAdvisor = Array.from(advisorMap.values())
+      .map(s => ({
+        ...s,
+        pendingBalance: Math.max(0, s.admissionTurnover - s.admissionRevenue),
+        collectionRate: s.admissionTurnover > 0 ? Math.round((s.admissionRevenue / s.admissionTurnover) * 100) : 0,
+        admissionRate: s.totalAssigned > 0 ? Number(((s.admissionCount / s.totalAssigned) * 100).toFixed(1)) : 0,
+      }))
+      .sort((a, b) => b.admissionRevenue - a.admissionRevenue || b.admissionTurnover - a.admissionTurnover || b.admissionCount - a.admissionCount)
+
+    const monthlyTrend = Array.from(monthlyMap.values())
+      .map(m => ({
+        ...m,
+        pendingBalance: Math.max(0, m.admissionTurnover - m.admissionRevenue),
+      }))
+      .sort((a, b) => b.month.localeCompare(a.month))
+
+    const allScopeReps = allowedRepIds
+      ? allRepsRaw.filter(r => allowedRepIds.includes(r._id.toString()))
+      : allRepsRaw
+
+    res.status(200).json({
+      success: true,
+      meta: { period, isAdmin, isManager },
+      kpiTotals: {
+        ...kpiTotals,
+        pendingBalance: Math.max(0, kpiTotals.admissionTurnover - kpiTotals.admissionRevenue),
+        collectionRate:
+          kpiTotals.admissionTurnover > 0
+            ? Math.round((kpiTotals.admissionRevenue / kpiTotals.admissionTurnover) * 100)
+            : 0,
+        admissionRate:
+          kpiTotals.totalAssigned > 0
+            ? Number(((kpiTotals.admissionCount / kpiTotals.totalAssigned) * 100).toFixed(1))
+            : 0,
+      },
+      byAdvisor,
+      monthlyTrend,
+      filterOptions: {
+        counselors: allScopeReps.map(r => ({ id: r._id.toString(), name: r.name, active: r.active !== false })),
+        teams: visibleGroups.map(g => ({ id: g._id.toString(), name: g.name })),
+        programs: Array.from(programSet).sort(),
+        sources: Array.from(sourceSet).sort(),
+      },
     })
   } catch (error) {
     res.status(500).json({ success: false, message: error.message })

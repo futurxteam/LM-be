@@ -7,6 +7,7 @@ import {
   getResponseSlaReport,
   getDemographicsReport,
   getOvertimeReport,
+  getAdmissionRevenueReport,
 } from '../controllers/statsController.js'
 import { requireAdminOrManager, requireAuth } from '../middleware/authMiddleware.js'
 
@@ -21,5 +22,6 @@ router.get('/discounts', requireAdminOrManager, getDiscountReport)
 router.get('/response-sla', requireAdminOrManager, getResponseSlaReport)
 router.get('/demographics', requireAdminOrManager, getDemographicsReport)
 router.get('/overtime-report', requireAdminOrManager, getOvertimeReport)
+router.get('/admission-revenue', requireAuth, getAdmissionRevenueReport)
 
 export default router
