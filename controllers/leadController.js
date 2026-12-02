@@ -1130,6 +1130,7 @@ export const getSalesRepsList = async (req, res) => {
           Lead.countDocuments({ ...assignedMatch, isDropped: true }),
           Lead.countDocuments({
             ...assignedMatch,
+            leadStatus: { $nin: ['CONVERTED BUSINESS', 'ONBOARDED BUSINESS', 'LOST', 'NON PROSPECT'] },
             isCompleted: { $ne: true },
             isDropped: { $ne: true },
             isCycleEnded: { $ne: true },

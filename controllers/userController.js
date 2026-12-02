@@ -260,15 +260,19 @@ export const getUserHistory = async (req, res) => {
     // Summary metrics across ALL leads ever tied to this advisor (never paginated)
     const allHistoryLeads = await Lead.find(baseHistoryQuery)
       .select(
-        'assignedTo initialAdvisor leadStatus courseFees paidAmount steps isCompleted isCycleEnded lostCycleCount'
+        'assignedTo initialAdvisor leadStatus courseFees paidAmount steps isCompleted isDropped isCycleEnded lostCycleCount'
       )
       .lean()
 
     let currentlyAssigned = 0
+    let currentlyActive = 0
     let initialAdvisorCount = 0
+    let qualifiedCount = 0
     let convertedCount = 0
     let onboardedCount = 0
     let lostCount = 0
+    let nonProspectCount = 0
+    let nonConnectCount = 0
     let totalStepsLogged = 0
     let totalBusinessValue = 0
     let totalPaidAmount = 0
@@ -276,11 +280,24 @@ export const getUserHistory = async (req, res) => {
     for (const l of allHistoryLeads) {
       const isCurrent = l.assignedTo?.repId && String(l.assignedTo.repId) === idStr
       const isInitial = l.initialAdvisor?.repId && String(l.initialAdvisor.repId) === idStr
-      if (isCurrent) currentlyAssigned++
+      if (isCurrent) {
+        currentlyAssigned++
+        if (
+          !TERMINAL_STATUSES.includes(l.leadStatus) &&
+          !l.isCompleted &&
+          !l.isDropped &&
+          !l.isCycleEnded
+        ) {
+          currentlyActive++
+        }
+      }
       if (isInitial) initialAdvisorCount++
+      if (l.leadStatus === 'QUALIFIED BUSINESS') qualifiedCount++
       if (l.leadStatus === 'CONVERTED BUSINESS') convertedCount++
       if (l.leadStatus === 'ONBOARDED BUSINESS') onboardedCount++
       if (l.leadStatus === 'LOST') lostCount++
+      if (l.leadStatus === 'NON PROSPECT') nonProspectCount++
+      if (l.leadStatus === 'NON-CONNECT') nonConnectCount++
       if (BUSINESS_STATUSES.includes(l.leadStatus)) {
         totalBusinessValue += Number(l.courseFees) || 0
         totalPaidAmount += Number(l.paidAmount) || 0
@@ -375,10 +392,14 @@ export const getUserHistory = async (req, res) => {
       summary: {
         totalAllocatedHistory: allHistoryLeads.length,
         currentlyAssigned,
+        currentlyActive,
         initialAdvisorCount,
+        qualifiedCount,
         convertedCount,
         onboardedCount,
         lostCount,
+        nonProspectCount,
+        nonConnectCount,
         totalStepsLogged,
         totalBusinessValue,
         totalPaidAmount,

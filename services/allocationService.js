@@ -103,6 +103,7 @@ export async function allocateLead(formId) {
             { 'assignedTo.repId': counselor._id },
             { 'assignedTo.repId': String(counselor._id) },
           ],
+          leadStatus: { $nin: ['CONVERTED BUSINESS', 'ONBOARDED BUSINESS', 'LOST', 'NON PROSPECT'] },
           isDropped: { $ne: true },
           isCompleted: { $ne: true },
           isCycleEnded: { $ne: true },
