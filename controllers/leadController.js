@@ -1094,45 +1094,53 @@ export const getFollowupSchedule = async (req, res) => {
 export const getSalesRepsList = async (req, res) => {
   try {
     const includeInactive = req.query?.includeInactive === 'true'
-    const repFilter = includeInactive ? { role: 'sales' } : { role: 'sales', active: { $ne: false } }
+    const repFilter = includeInactive
+      ? { role: { $in: ['sales', 'manager'] } }
+      : { role: { $in: ['sales', 'manager'] }, active: { $ne: false } }
     const reps = await User.find(repFilter).lean()
 
     const repStats = await Promise.all(
       reps.map(async rep => {
         const repId = rep._id
-        const assignedCount = await Lead.countDocuments({ 'assignedTo.repId': repId })
-        const contactedCount = await Lead.countDocuments({
-          'assignedTo.repId': repId,
-          status: 'Contacted',
-        })
-        const notContactedCount = await Lead.countDocuments({
-          'assignedTo.repId': repId,
-          status: 'Not Contacted',
-        })
-        const enrolledCount = await Lead.countDocuments({
-          'assignedTo.repId': repId,
-          subStatus: { $regex: /enrolled/i },
-        })
+        const repIdStr = rep._id.toString()
+        const assignedMatch = {
+          $or: [{ 'assignedTo.repId': repId }, { 'assignedTo.repId': repIdStr }],
+        }
 
-        const completedCount = await Lead.countDocuments({
-          'assignedTo.repId': repId,
-          isCompleted: true,
-        })
-        const droppedCount = await Lead.countDocuments({
-          'assignedTo.repId': repId,
-          isDropped: true,
-        })
-        const activeCount = await Lead.countDocuments({
-          'assignedTo.repId': repId,
-          isCompleted: { $ne: true },
-          isDropped: { $ne: true },
-        })
+        const [
+          assignedCount,
+          contactedCount,
+          notContactedCount,
+          enrolledCount,
+          completedCount,
+          droppedCount,
+          activeCount,
+        ] = await Promise.all([
+          Lead.countDocuments(assignedMatch),
+          Lead.countDocuments({ ...assignedMatch, status: 'Contacted' }),
+          Lead.countDocuments({ ...assignedMatch, status: 'Not Contacted' }),
+          Lead.countDocuments({
+            ...assignedMatch,
+            $or: [
+              { leadStatus: { $in: ['CONVERTED BUSINESS', 'ONBOARDED BUSINESS'] } },
+              { subStatus: { $regex: /enrolled/i } },
+            ],
+          }),
+          Lead.countDocuments({ ...assignedMatch, isCompleted: true }),
+          Lead.countDocuments({ ...assignedMatch, isDropped: true }),
+          Lead.countDocuments({
+            ...assignedMatch,
+            isCompleted: { $ne: true },
+            isDropped: { $ne: true },
+            isCycleEnded: { $ne: true },
+          }),
+        ])
 
         const contactRate = assignedCount > 0 ? Math.round((contactedCount / assignedCount) * 100) : 0
 
         return {
-          id: rep._id.toString(),
-          _id: rep._id.toString(),
+          id: repIdStr,
+          _id: repIdStr,
           name: rep.name,
           email: rep.email,
           role: rep.title || rep.role,
@@ -1142,6 +1150,7 @@ export const getSalesRepsList = async (req, res) => {
           active: rep.active,
           groupId: rep.groupId || null,
           isGroupManager: Boolean(rep.isGroupManager),
+          receiveLeads: rep.receiveLeads !== false,
           totalAssigned: assignedCount,
           assignedCount,
           activeCount,
