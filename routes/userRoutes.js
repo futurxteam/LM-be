@@ -10,11 +10,17 @@ import {
   pauseOrResumeUser,
   getUserHistory,
   deleteUser,
+  getTeamShifts,
+  updateUserShiftSchedule,
 } from '../controllers/userController.js'
 
-import { requireAdmin } from '../middleware/authMiddleware.js'
+import { requireAdmin, requireAdminOrManager } from '../middleware/authMiddleware.js'
 
 const router = express.Router()
+
+// Shift schedule endpoints accessible by Admin and Group Managers
+router.get('/team-shifts', requireAdminOrManager, getTeamShifts)
+router.patch('/:id/shift', requireAdminOrManager, updateUserShiftSchedule)
 
 router.use(requireAdmin)
 

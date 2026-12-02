@@ -1,7 +1,11 @@
 import CourseProgram, { ensureDefaultPrograms } from '../models/CourseProgram.js'
+import Lead from '../models/Lead.js'
+import MetaIntegration from '../models/MetaIntegration.js'
 import {
   getOrCreateCrmSettings,
   LEAD_STATUSES,
+  FOLLOWUP_EXEMPT_STATUSES,
+  DEFAULT_LEAD_SOURCES,
   INQUIRY_INTENT_STATUSES,
   DEFAULT_TELEGRAM_TEMPLATES,
   deriveHeatTierFromStatus,
@@ -38,12 +42,20 @@ export const getCrmMeta = async (req, res) => {
       ...(isAdmin ? { heatTier: cat.heatTier || deriveHeatTierFromStatus(cat.leadStatus) } : {}),
     }))
 
+    const cleanSources = (Array.isArray(settings.leadSources) && settings.leadSources.length > 0
+      ? settings.leadSources
+      : DEFAULT_LEAD_SOURCES
+    ).filter(s => s && !/^manual(\s+entry)?$/i.test(String(s).trim()))
+
     res.status(200).json({
       success: true,
       programs: programs.filter(p => p.active !== false),
       allPrograms: isAdmin ? programs : undefined,
       outcomeCategories: sanitizedCategories,
       lostReasons: settings.lostReasons || [],
+      leadSources: cleanSources,
+      campaignSourceMappings: settings.campaignSourceMappings || [],
+      followupExemptStatuses: FOLLOWUP_EXEMPT_STATUSES,
       inquiryIntentStatuses: INQUIRY_INTENT_STATUSES,
       leadStatuses: LEAD_STATUSES,
       policy: {
@@ -68,15 +80,35 @@ export const getCrmMeta = async (req, res) => {
 // -------------------------------------------------------------
 export const getCrmSettings = async (req, res) => {
   try {
-    const [settings, programs, telegramBotStatus] = await Promise.all([
+    const [settings, programs, telegramBotStatus, leadCampaigns, metaDoc] = await Promise.all([
       getOrCreateCrmSettings(),
       ensureDefaultPrograms(),
       getTelegramBotStatus(),
+      Lead.distinct('campaignName'),
+      MetaIntegration.findOne().select('selectedForms').lean(),
     ])
+
+    const campaignSet = new Set()
+    ;(leadCampaigns || []).forEach(c => {
+      const clean = String(c || '').trim()
+      if (clean && clean !== 'Direct Admission / Manual Typing') campaignSet.add(clean)
+    })
+    ;(metaDoc?.selectedForms || []).forEach(f => {
+      if (f.campaignName) campaignSet.add(String(f.campaignName).trim())
+      ;(f.linkedCampaigns || []).forEach(lc => {
+        if (lc.campaignName) campaignSet.add(String(lc.campaignName).trim())
+      })
+    })
+    ;(settings.campaignSourceMappings || []).forEach(m => {
+      if (m.campaignName) campaignSet.add(String(m.campaignName).trim())
+    })
+
     res.status(200).json({
       success: true,
       settings,
       programs,
+      existingCampaigns: Array.from(campaignSet).sort((a, b) => a.localeCompare(b)),
+      defaultLeadSources: DEFAULT_LEAD_SOURCES,
       telegramBotStatus,
       defaultTelegramTemplates: DEFAULT_TELEGRAM_TEMPLATES,
       telegramEventMeta: TELEGRAM_EVENT_META,
@@ -100,6 +132,8 @@ export const updateCrmSettings = async (req, res) => {
       allowSalesFinancialEdit,
       outcomeCategories,
       lostReasons,
+      leadSources,
+      campaignSourceMappings,
       telegramSettings,
     } = req.body || {}
 
@@ -151,6 +185,29 @@ export const updateCrmSettings = async (req, res) => {
       settings.lostReasons = lostReasons.map(r => String(r || '').trim()).filter(Boolean)
     }
 
+    if (Array.isArray(leadSources) && leadSources.length > 0) {
+      const cleaned = Array.from(
+        new Set(
+          leadSources
+            .map(s => String(s || '').trim())
+            .filter(s => s && !/^manual(\s+entry)?$/i.test(s))
+        )
+      )
+      if (!cleaned.some(s => s.toLowerCase() === 'other')) {
+        cleaned.push('Other')
+      }
+      settings.leadSources = cleaned
+    }
+
+    if (Array.isArray(campaignSourceMappings)) {
+      settings.campaignSourceMappings = campaignSourceMappings
+        .filter(m => m && String(m.campaignName || '').trim() && String(m.source || '').trim())
+        .map(m => ({
+          campaignName: String(m.campaignName).trim(),
+          source: String(m.source).trim(),
+        }))
+    }
+
     if (telegramSettings && typeof telegramSettings === 'object') {
       const currentTg = settings.telegramSettings || {}
       const nextEvents = {
@@ -160,6 +217,7 @@ export const updateCrmSettings = async (req, res) => {
         discountApproved: currentTg.events?.discountApproved !== false,
         discountRejected: currentTg.events?.discountRejected !== false,
         businessMilestone: currentTg.events?.businessMilestone !== false,
+        overtimePoolAlert: currentTg.events?.overtimePoolAlert !== false,
       }
       if (telegramSettings.events && typeof telegramSettings.events === 'object') {
         Object.keys(nextEvents).forEach(k => {

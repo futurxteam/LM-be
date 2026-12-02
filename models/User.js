@@ -32,6 +32,13 @@ const userSchema = new mongoose.Schema(
     groupId: { type: mongoose.Schema.Types.ObjectId, ref: 'CounselorGroup', default: null },
     isGroupManager: { type: Boolean, default: false },
     receiveLeads: { type: Boolean, default: true },
+    shiftSchedule: {
+      normalStart: { type: String, default: '09:00' },
+      normalEnd: { type: String, default: '17:00' },
+      overtimeEnabled: { type: Boolean, default: false },
+      overtimeStart: { type: String, default: '17:00' },
+      overtimeEnd: { type: String, default: '20:00' },
+    },
     telegramChatId: { type: String, default: '', trim: true },
     telegramLinkToken: { type: String, default: '', index: true },
     telegramLinkedAt: { type: Date, default: null },

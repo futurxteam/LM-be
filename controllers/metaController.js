@@ -4,6 +4,8 @@ import Lead from '../models/Lead.js'
 import User from '../models/User.js'
 import { extractLeadFromRow, sanitizePhone } from '../utils/leadParser.js'
 import { syncMetaLeads } from '../services/metaLeadService.js'
+import { getOrCreateCrmSettings } from '../models/CrmSettings.js'
+import { findDuplicateLeadByPhone, normalizePhone, resolveLeadSource } from '../utils/leadUtils.js'
 
 /**
  * Automatically subscribes a Facebook Page to the Meta App for real-time leadgen webhooks
@@ -646,6 +648,7 @@ export const saveSelectedForms = async (req, res) => {
       return {
         formId: fid,
         formName: f.formName || 'Lead Form',
+        formTag: String(f.formTag !== undefined ? f.formTag : (existing?.formTag || '')).trim(),
         campaignId: f.campaignId || existing?.campaignId || '',
         campaignName: f.campaignName || existing?.campaignName || '',
         campaignStatus: f.campaignStatus || existing?.campaignStatus || '',
@@ -669,6 +672,26 @@ export const saveSelectedForms = async (req, res) => {
     config.lastSuccessfulSyncAt = now
 
     await config.save()
+
+    // Sync updated formTag onto existing leads from those forms so Sales Advisors see them immediately
+    await Promise.all(
+      (config.selectedForms || []).map(async f => {
+        const tag = String(f.formTag || '').trim()
+        const prevTag = String(existingFormsMap.get(String(f.formId))?.formTag || '').trim()
+        if (tag !== prevTag) {
+          await Lead.updateMany(
+            {
+              $or: [
+                { formId: String(f.formId) },
+                ...(f.formName ? [{ formName: f.formName }] : []),
+              ],
+            },
+            { $set: { formTag: tag } }
+          )
+        }
+      })
+    )
+
     const activeCount = config.selectedForms.filter(f => f.active).length
 
     // Ensure Facebook Page is subscribed for real-time leadgen webhooks
@@ -932,32 +955,45 @@ export const importSelectedLeads = async (req, res) => {
 
     let addedCount = 0
     let skippedCount = 0
+    const [crmSettings, metaDoc] = await Promise.all([
+      getOrCreateCrmSettings(),
+      MetaIntegration.findOne().select('selectedForms').lean(),
+    ])
+    const mappings = crmSettings?.campaignSourceMappings || []
+    const formTagById = new Map((metaDoc?.selectedForms || []).map(f => [String(f.formId), String(f.formTag || '').trim()]))
 
     for (const leadData of leads) {
       const cleanPhone = sanitizePhone(leadData.phone)
 
-      // Duplicate check
-      const existing = await Lead.findOne({
-        $or: [
-          { metaLeadId: leadData.metaLeadId },
-          ...(cleanPhone ? [{ phone: cleanPhone }] : []),
-        ],
-      })
+      // Duplicate check (metaLeadId OR normalized last-10-digit phone)
+      const existingByMeta = leadData.metaLeadId
+        ? await Lead.findOne({ metaLeadId: leadData.metaLeadId }).select('_id').lean()
+        : null
+      const existingByPhone = !existingByMeta && cleanPhone ? await findDuplicateLeadByPhone(cleanPhone) : null
 
-      if (existing) {
+      if (existingByMeta || existingByPhone) {
         skippedCount++
         continue
       }
+
+      const resolvedSource = resolveLeadSource(
+        { campaignName: leadData.campaignName, platform: leadData.platform || 'Instagram' },
+        mappings
+      )
 
       const newLead = new Lead({
         metaLeadId: leadData.metaLeadId,
         fullName: leadData.fullName || 'Unknown Candidate',
         phone: cleanPhone || leadData.phone,
+        normalizedPhone: normalizePhone(cleanPhone || leadData.phone),
         email: leadData.email,
         qualification: leadData.qualification,
         preferredLocation: leadData.preferredLocation,
         learningMode: leadData.learningMode,
+        leadSource: resolvedSource,
+        formId: String(leadData.formId || ''),
         formName: leadData.formName,
+        formTag: formTagById.get(String(leadData.formId || '')) || '',
         campaignName: leadData.campaignName || 'Meta Ads',
         createdTime: leadData.createdTime ? new Date(leadData.createdTime) : new Date(),
         assignmentStatus: 'UNASSIGNED',

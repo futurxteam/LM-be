@@ -4,6 +4,7 @@ const selectedFormSchema = new mongoose.Schema(
   {
     formId: { type: String, required: true },
     formName: { type: String, default: 'Meta Lead Form' },
+    formTag: { type: String, default: '', trim: true },
     campaignId: { type: String, default: '' },
     campaignName: { type: String, default: '' },
     campaignStatus: { type: String, default: '' },

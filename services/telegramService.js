@@ -11,6 +11,7 @@ const EVENT_TO_USER_PREF = {
   discountApproved: 'discountDecision',
   discountRejected: 'discountDecision',
   businessMilestone: 'businessMilestone',
+  overtimePoolAlert: 'newLead',
 }
 
 export const TELEGRAM_EVENT_META = [
@@ -49,6 +50,12 @@ export const TELEGRAM_EVENT_META = [
     label: 'Business Milestone Reached',
     audience: 'Admins (Telegram-enabled)',
     placeholders: ['status', 'leadName', 'phone', 'course', 'agreedAmount', 'paidAmount', 'assignedTo'],
+  },
+  {
+    key: 'overtimePoolAlert',
+    label: 'After-Hours / Overtime Pool Alert',
+    audience: 'Admins (Telegram-enabled)',
+    placeholders: ['leadName', 'phone', 'course', 'source', 'arrivedAt'],
   },
 ]
 

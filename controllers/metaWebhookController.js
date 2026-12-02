@@ -5,6 +5,8 @@ import { extractLeadFromRow, sanitizePhone } from '../utils/leadParser.js'
 import { sendTelegramLeadAlert, sendWebhookLeadAlert } from '../services/metaLeadService.js'
 import { allocateLead } from '../services/allocationService.js'
 import { notifyTelegramEvent } from '../services/telegramService.js'
+import { getOrCreateCrmSettings } from '../models/CrmSettings.js'
+import { findDuplicateLeadByPhone, normalizePhone, resolveLeadSource, getIstClock } from '../utils/leadUtils.js'
 
 export const WEBHOOK_VERIFY_TOKEN =
   process.env.META_WEBHOOK_VERIFY_TOKEN || 'futureace_leadgen_webhook_2026'
@@ -178,27 +180,32 @@ async function processLiveLead(leadgenId, formId, pageId) {
 
     const cleanPhone = sanitizePhone(parsed.phone)
 
-    // 3. Deduplication Check
-    const existing = await Lead.findOne({
-      $or: [
-        { metaLeadId: String(raw.id) },
-        ...(cleanPhone ? [{ phone: cleanPhone }] : []),
-      ],
-    })
+    // 3. Deduplication Check (metaLeadId OR normalized last-10-digit phone)
+    const existingByMeta = await Lead.findOne({ metaLeadId: String(raw.id) }).select('_id').lean()
+    const existingByPhone = !existingByMeta && cleanPhone ? await findDuplicateLeadByPhone(cleanPhone) : null
+    const existing = existingByMeta || existingByPhone
 
     if (existing) {
       console.warn(`⚠️ [Meta Webhook Skipped: Duplicate] Candidate "${parsed.fullName}" (Phone: ${cleanPhone || raw.id}) already exists in CRM (Lead ID: ${existing._id}).`)
       return
     }
 
-    // 4. Capacity-Aware Round-Robin Lead Allocation
+    // 4. Capacity-Aware & Shift-Aware Round-Robin Lead Allocation
     console.log(`⚖️ [Meta Webhook] Running lead assignment engine for form: "${formName}" (ID: ${formId || raw.form_id})...`)
-    const allocation = await allocateLead(formId || raw.form_id)
+    const [allocation, crmSettings] = await Promise.all([
+      allocateLead(formId || raw.form_id),
+      getOrCreateCrmSettings(),
+    ])
+    const resolvedSource = resolveLeadSource(
+      { campaignName: parsed.campaignName || formConfig.campaignName, platform: parsed.platform || 'Instagram' },
+      crmSettings?.campaignSourceMappings || []
+    )
 
     const newLead = new Lead({
       metaLeadId: String(raw.id),
       fullName: parsed.fullName || 'Unknown Candidate',
       phone: cleanPhone || parsed.phone,
+      normalizedPhone: normalizePhone(cleanPhone || parsed.phone),
       email: parsed.email,
       qualification: parsed.qualification || 'Degree',
       age: parsed.age || null,
@@ -213,10 +220,14 @@ async function processLiveLead(leadgenId, formId, pageId) {
       interestReason: parsed.interestReason || '',
       careerRole: parsed.careerRole || 'Hospital Administration',
       platform: parsed.platform || 'Instagram',
-      campaignName: parsed.campaignName || 'Meta Ads',
+      leadSource: resolvedSource,
+      campaignName: parsed.campaignName || formConfig.campaignName || 'Meta Ads',
       adsetName: parsed.adsetName,
       adName: parsed.adName,
+      formId: resolvedFormId,
       formName,
+      formTag: String(formConfig.formTag || '').trim(),
+      assignmentShiftType: allocation.shiftType || (allocation.assignedTo ? 'Normal' : 'Pool'),
       createdTime: parsed.createdTime ? new Date(parsed.createdTime) : new Date(),
       assignmentStatus: allocation.assignmentStatus,
       assignedTo: allocation.assignedTo,
@@ -244,6 +255,20 @@ async function processLiveLead(leadgenId, formId, pageId) {
     } catch (saveErr) {
       console.error('❌ [Meta Webhook Error: Database Save Failed]', saveErr.message, saveErr)
       return
+    }
+
+    if (allocation.poolReason === 'no_overtime_rep') {
+      notifyTelegramEvent(
+        'overtimePoolAlert',
+        {
+          leadName: savedLead.fullName,
+          phone: savedLead.phone || 'N/A',
+          course: savedLead.courseProgram || 'Not Specified',
+          source: savedLead.leadSource || savedLead.platform || 'Meta Ads',
+          arrivedAt: getIstClock(savedLead.createdTime || new Date()).formatted,
+        },
+        { includeAdmins: true }
+      )
     }
 
     console.log('\n' + '='.repeat(68))

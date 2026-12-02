@@ -3,32 +3,50 @@ import User from '../models/User.js'
 import Lead from '../models/Lead.js'
 import CounselorGroup from '../models/CounselorGroup.js'
 import { isCounselorPaused } from '../utils/counselorUtils.js'
+import { getIstClock, parseTimeToMinutes, isWithinTimeWindow } from '../utils/leadUtils.js'
 
 /**
- * Capacity-Aware Round-Robin Lead Allocation Engine
- * - If form has assigned group, rotates among group members.
- * - If form has specific counselors, rotates among them.
- * - Default: Rotates among all active admissions counselors.
- * - Rule: Counselors who clear their leads (isDropped=true or isCompleted=true)
- *   have lower active load, earning priority in the rotation!
+ * Capacity-Aware & Shift-Aware Round-Robin Lead Allocation Engine
+ * - Supports both Meta Form routing (formId) and Direct/Public/Bulk routing ({ bypassMetaFormGate: true }).
+ * - Time-based Shift Priority (IST):
+ *   1. Counselors currently inside their configured Normal Shift Hours.
+ *   2. If outside Normal Hours, counselors with Overtime enabled AND currently inside their Overtime Hours.
+ *   3. If no Overtime counselor is available, places lead in System Pool (poolReason: 'no_overtime_rep')
+ *      so callers can alert Admin via Telegram.
+ * - Capacity Rule: Within the eligible time-tier, prioritizes lowest active open lead backlog.
  */
-export async function allocateLead(formId) {
+export async function allocateLead(formId, options = {}) {
   try {
-    const config = await MetaIntegration.findOne()
-    const form = config?.selectedForms?.find(f => f.formId === String(formId))
+    const { bypassMetaFormGate = false, groupId: explicitGroupId = null } = options || {}
+    let config = null
+    let form = null
+    let assignedGroupId = explicitGroupId || null
 
-    // Form MUST be explicitly enabled (active: true) in CRM to auto-assign leads!
-    if (!form || !form.active) {
-      console.log(`ℹ️ [Allocation Engine] Form "${form?.formName || formId}" is NOT enabled (active: false). Auto-assignment skipped -> Lead placed as UNASSIGNED in Pool.`)
-      return {
-        assignmentStatus: 'UNASSIGNED',
-        assignedTo: null,
-        groupId: null,
+    if (formId) {
+      config = await MetaIntegration.findOne()
+      form = config?.selectedForms?.find(f => f.formId === String(formId))
+
+      // Meta form MUST be explicitly enabled (active: true) unless bypassed
+      if (!bypassMetaFormGate && (!form || !form.active)) {
+        console.log(
+          `ℹ️ [Allocation Engine] Form "${form?.formName || formId}" is NOT enabled (active: false). Auto-assignment skipped -> Lead placed as UNASSIGNED in Pool.`
+        )
+        return {
+          assignmentStatus: 'UNASSIGNED',
+          assignedTo: null,
+          groupId: null,
+          shiftType: 'Pool',
+          poolReason: 'form_inactive',
+        }
       }
+      if (!assignedGroupId && form?.assignedGroupId) {
+        assignedGroupId = form.assignedGroupId
+      }
+    } else if (!bypassMetaFormGate) {
+      // Called without formId (e.g. Manual Add Lead auto round-robin) -> allow all active reps
     }
 
     let candidates = []
-    let assignedGroupId = form?.assignedGroupId || null
 
     const eligibleBaseFilter = {
       active: { $ne: false },
@@ -47,7 +65,7 @@ export async function allocateLead(formId) {
       }
     }
 
-    // 2. Check if assigned to specific Counselors
+    // 2. Check if assigned to specific Counselors on the form
     if (candidates.length === 0 && form?.assignedCounselorIds && form.assignedCounselorIds.length > 0) {
       candidates = await User.find({
         _id: { $in: form.assignedCounselorIds },
@@ -68,20 +86,65 @@ export async function allocateLead(formId) {
     }
     candidates = availableCandidates
 
-    // If still no eligible counselors exist in the system (no users, all paused, or manage-only), place in System Pool
     if (candidates.length === 0) {
       console.warn('⚠️ [Allocation Engine] No eligible active counselors found in database. Lead placed as UNASSIGNED in System Pool.')
       return {
         assignmentStatus: 'UNASSIGNED',
         assignedTo: null,
         groupId: null,
+        shiftType: 'Pool',
+        poolReason: 'no_active_counselors',
       }
     }
 
-    // 4. Single Counselor assigned -> 100% of leads to this counselor
-    if (candidates.length === 1) {
-      const single = candidates[0]
-      console.log(`⚖️ [Allocation Engine] Direct Assignment (100%): Routed to Counselor "${single.name}" [${single.title || 'Admissions Counselor'}]`)
+    // 4. Time-Based Shift & Overtime Filtering (IST)
+    const nowClock = getIstClock(new Date())
+    const normalCandidates = []
+    const overtimeCandidates = []
+
+    for (const c of candidates) {
+      const sched = c.shiftSchedule || {}
+      const nStart = parseTimeToMinutes(sched.normalStart, 9 * 60)
+      const nEnd = parseTimeToMinutes(sched.normalEnd, 17 * 60)
+      if (isWithinTimeWindow(nowClock.minutesOfDay, nStart, nEnd)) {
+        normalCandidates.push(c)
+        continue
+      }
+      if (sched.overtimeEnabled) {
+        const otStart = parseTimeToMinutes(sched.overtimeStart, 17 * 60)
+        const otEnd = parseTimeToMinutes(sched.overtimeEnd, 20 * 60)
+        if (isWithinTimeWindow(nowClock.minutesOfDay, otStart, otEnd)) {
+          overtimeCandidates.push(c)
+        }
+      }
+    }
+
+    let shiftTierCandidates = []
+    let shiftType = 'Normal'
+
+    if (normalCandidates.length > 0) {
+      shiftTierCandidates = normalCandidates
+      shiftType = 'Normal'
+    } else if (overtimeCandidates.length > 0) {
+      shiftTierCandidates = overtimeCandidates
+      shiftType = 'Overtime'
+    } else {
+      console.log(
+        `🌙 [Allocation Engine] Current time (${nowClock.formatted}) is outside normal hours and no counselor has Overtime enabled. Routing to System Pool & flagging Admin Telegram alert.`
+      )
+      return {
+        assignmentStatus: 'UNASSIGNED',
+        assignedTo: null,
+        groupId: null,
+        shiftType: 'Pool',
+        poolReason: 'no_overtime_rep',
+      }
+    }
+
+    // 5. Single eligible counselor in active shift tier -> direct assignment
+    if (shiftTierCandidates.length === 1) {
+      const single = shiftTierCandidates[0]
+      console.log(`⚖️ [Allocation Engine] Direct Assignment (${shiftType}): Routed to "${single.name}"`)
       return {
         assignmentStatus: 'ASSIGNED',
         assignedTo: {
@@ -91,13 +154,13 @@ export async function allocateLead(formId) {
           assignedAt: new Date(),
         },
         groupId: single.groupId || assignedGroupId || null,
+        shiftType,
       }
     }
 
-    // 5. Multiple Counselors -> Capacity-Aware Round-Robin
-    // Measure active load for each counselor (leads NOT dropped and NOT completed)
+    // 6. Multiple Counselors -> Capacity-Aware Round-Robin (Active Open Leads Only)
     const counselorStats = await Promise.all(
-      candidates.map(async counselor => {
+      shiftTierCandidates.map(async counselor => {
         const activeCount = await Lead.countDocuments({
           $or: [
             { 'assignedTo.repId': counselor._id },
@@ -131,9 +194,6 @@ export async function allocateLead(formId) {
       })
     )
 
-    // Sort by:
-    // 1. activeCount ASCENDING (counselor with lowest active backlog has the most pool space!)
-    // 2. resolvedCount DESCENDING (reward counselors who have dropped/completed more leads)
     counselorStats.sort((a, b) => {
       if (a.activeCount !== b.activeCount) {
         return a.activeCount - b.activeCount
@@ -142,11 +202,12 @@ export async function allocateLead(formId) {
     })
 
     const chosen = counselorStats[0].counselor
-    console.log(`⚖️ [Allocation Engine] Capacity Round-Robin (${candidates.length} counselors): Selected "${chosen.name}" (Active Backlog: ${counselorStats[0].activeCount})`)
+    console.log(
+      `⚖️ [Allocation Engine] Capacity Round-Robin (${shiftType}, ${shiftTierCandidates.length} counselors): Selected "${chosen.name}" (Active Backlog: ${counselorStats[0].activeCount})`
+    )
 
-    // Advance round-robin pointer on the form
     if (form && config) {
-      form.roundRobinIndex = ((form.roundRobinIndex || 0) + 1) % candidates.length
+      form.roundRobinIndex = ((form.roundRobinIndex || 0) + 1) % shiftTierCandidates.length
       await config.save()
     }
 
@@ -159,6 +220,7 @@ export async function allocateLead(formId) {
         assignedAt: new Date(),
       },
       groupId: chosen.groupId || assignedGroupId || null,
+      shiftType,
     }
   } catch (err) {
     console.error('Error in lead allocation engine:', err)
@@ -166,7 +228,8 @@ export async function allocateLead(formId) {
       assignmentStatus: 'UNASSIGNED',
       assignedTo: null,
       groupId: null,
+      shiftType: 'Pool',
+      poolReason: 'error',
     }
   }
 }
-

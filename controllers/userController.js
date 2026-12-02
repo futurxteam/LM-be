@@ -201,6 +201,13 @@ export const getAllUsers = async (req, res) => {
           groupId: u.groupId || null,
           isGroupManager: Boolean(u.isGroupManager),
           receiveLeads: u.receiveLeads !== false,
+          shiftSchedule: {
+            normalStart: u.shiftSchedule?.normalStart || '09:00',
+            normalEnd: u.shiftSchedule?.normalEnd || '17:00',
+            overtimeEnabled: Boolean(u.shiftSchedule?.overtimeEnabled),
+            overtimeStart: u.shiftSchedule?.overtimeStart || '17:00',
+            overtimeEnd: u.shiftSchedule?.overtimeEnd || '20:00',
+          },
           telegramChatId: u.telegramChatId || '',
           telegramNotificationsEnabled: Boolean(u.telegramNotificationsEnabled),
           telegramPreferences: normalizeUserTelegramPrefs(u.telegramPreferences),
@@ -512,6 +519,7 @@ export const updateUser = async (req, res) => {
       groupId,
       isGroupManager,
       receiveLeads,
+      shiftSchedule,
       telegramChatId,
       telegramNotificationsEnabled,
       telegramPreferences,
@@ -580,6 +588,20 @@ export const updateUser = async (req, res) => {
       user.receiveLeads = Boolean(receiveLeads)
     }
 
+    if (shiftSchedule && typeof shiftSchedule === 'object') {
+      user.shiftSchedule = {
+        normalStart: String(shiftSchedule.normalStart || user.shiftSchedule?.normalStart || '09:00').trim(),
+        normalEnd: String(shiftSchedule.normalEnd || user.shiftSchedule?.normalEnd || '17:00').trim(),
+        overtimeEnabled:
+          shiftSchedule.overtimeEnabled !== undefined
+            ? Boolean(shiftSchedule.overtimeEnabled)
+            : Boolean(user.shiftSchedule?.overtimeEnabled),
+        overtimeStart: String(shiftSchedule.overtimeStart || user.shiftSchedule?.overtimeStart || '17:00').trim(),
+        overtimeEnd: String(shiftSchedule.overtimeEnd || user.shiftSchedule?.overtimeEnd || '20:00').trim(),
+      }
+      user.markModified('shiftSchedule')
+    }
+
     if (telegramChatId !== undefined) {
       user.telegramChatId = String(telegramChatId || '').trim()
     }
@@ -630,6 +652,13 @@ export const updateUser = async (req, res) => {
         avatar: user.avatar,
         active: user.active,
         disabledAt: user.disabledAt,
+        shiftSchedule: user.shiftSchedule || {
+          normalStart: '09:00',
+          normalEnd: '17:00',
+          overtimeEnabled: false,
+          overtimeStart: '17:00',
+          overtimeEnd: '20:00',
+        },
         telegramChatId: user.telegramChatId || '',
         telegramNotificationsEnabled: Boolean(user.telegramNotificationsEnabled),
         telegramPreferences: normalizeUserTelegramPrefs(user.telegramPreferences),
@@ -1011,6 +1040,108 @@ export const pauseOrResumeUser = async (req, res) => {
   } catch (error) {
     console.error('[pauseOrResumeUser] Error:', error)
     return res.status(500).json({ success: false, message: 'Failed to update pause status', error: error.message })
+  }
+}
+
+// -------------------------------------------------------------
+// GET /api/users/team-shifts - Admin (all reps) or Group Manager (their group)
+// -------------------------------------------------------------
+export const getTeamShifts = async (req, res) => {
+  try {
+    const isAdmin = req.user?.role === 'admin'
+    const filter = { role: { $in: ['sales', 'manager'] }, active: { $ne: false } }
+    if (!isAdmin) {
+      if (!req.user?.groupId) {
+        return res.status(200).json({ success: true, users: [] })
+      }
+      filter.groupId = req.user.groupId
+    }
+    const reps = await User.find(filter)
+      .select('name email role title avatar active groupId isGroupManager receiveLeads isPaused shiftSchedule')
+      .sort({ name: 1 })
+      .lean()
+
+    const formatted = reps.map(u => ({
+      id: u._id.toString(),
+      _id: u._id.toString(),
+      name: u.name,
+      email: u.email,
+      role: u.role,
+      title: u.title || 'Admissions Counselor',
+      avatar: u.avatar || generateAvatar(u.name),
+      groupId: u.groupId || null,
+      isGroupManager: Boolean(u.isGroupManager),
+      receiveLeads: u.receiveLeads !== false,
+      isPaused: Boolean(u.isPaused),
+      shiftSchedule: {
+        normalStart: u.shiftSchedule?.normalStart || '09:00',
+        normalEnd: u.shiftSchedule?.normalEnd || '17:00',
+        overtimeEnabled: Boolean(u.shiftSchedule?.overtimeEnabled),
+        overtimeStart: u.shiftSchedule?.overtimeStart || '17:00',
+        overtimeEnd: u.shiftSchedule?.overtimeEnd || '20:00',
+      },
+    }))
+    res.status(200).json({ success: true, users: formatted })
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message })
+  }
+}
+
+// -------------------------------------------------------------
+// PATCH /api/users/:id/shift - Update per-rep shift & overtime schedule (Admin or Group Manager)
+// -------------------------------------------------------------
+export const updateUserShiftSchedule = async (req, res) => {
+  try {
+    const { id } = req.params
+    const user = await User.findById(id)
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User not found' })
+    }
+
+    const isAdmin = req.user?.role === 'admin'
+    if (!isAdmin) {
+      const callerGroup = req.user?.groupId ? String(req.user.groupId) : ''
+      const targetGroup = user.groupId ? String(user.groupId) : ''
+      if (!callerGroup || callerGroup !== targetGroup) {
+        return res.status(403).json({
+          success: false,
+          message: 'Managers can only update shift schedules for counselors in their own group.',
+        })
+      }
+    }
+
+    const { normalStart, normalEnd, overtimeEnabled, overtimeStart, overtimeEnd } = req.body || {}
+    const timeRe = /^([01]\d|2[0-3]):[0-5]\d$/
+    const nextNormalStart = normalStart !== undefined ? String(normalStart).trim() : (user.shiftSchedule?.normalStart || '09:00')
+    const nextNormalEnd = normalEnd !== undefined ? String(normalEnd).trim() : (user.shiftSchedule?.normalEnd || '17:00')
+    const nextOtStart = overtimeStart !== undefined ? String(overtimeStart).trim() : (user.shiftSchedule?.overtimeStart || '17:00')
+    const nextOtEnd = overtimeEnd !== undefined ? String(overtimeEnd).trim() : (user.shiftSchedule?.overtimeEnd || '20:00')
+
+    if (!timeRe.test(nextNormalStart) || !timeRe.test(nextNormalEnd) || !timeRe.test(nextOtStart) || !timeRe.test(nextOtEnd)) {
+      return res.status(400).json({ success: false, message: 'Shift times must be in valid HH:mm (24-hour) format.' })
+    }
+
+    user.shiftSchedule = {
+      normalStart: nextNormalStart,
+      normalEnd: nextNormalEnd,
+      overtimeEnabled: overtimeEnabled !== undefined ? Boolean(overtimeEnabled) : Boolean(user.shiftSchedule?.overtimeEnabled),
+      overtimeStart: nextOtStart,
+      overtimeEnd: nextOtEnd,
+    }
+    user.markModified('shiftSchedule')
+    await user.save()
+
+    res.status(200).json({
+      success: true,
+      message: `Shift schedule updated for ${user.name}.`,
+      user: {
+        id: user._id.toString(),
+        name: user.name,
+        shiftSchedule: user.shiftSchedule,
+      },
+    })
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message })
   }
 }
 

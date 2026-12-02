@@ -19,6 +19,22 @@ export const BUSINESS_STATUSES = [
   'ONBOARDED BUSINESS',
 ]
 
+export const FOLLOWUP_EXEMPT_STATUSES = [
+  'NON PROSPECT',
+  'LOST',
+  'CONVERTED BUSINESS',
+  'ONBOARDED BUSINESS',
+]
+
+export const DEFAULT_LEAD_SOURCES = [
+  'Instagram',
+  'Facebook',
+  'College',
+  'Workshop',
+  'Referral',
+  'Other',
+]
+
 export const INQUIRY_INTENT_STATUSES = [
   'Just Exploring & Searching',
   'Comparing Program & Price',
@@ -93,6 +109,8 @@ export const DEFAULT_TELEGRAM_TEMPLATES = {
     'Discount Request Rejected\nLead: {{leadName}} ({{phone}})\nRequested Agreed: ₹{{agreedAmount}}\nRejected By: {{decidedBy}}\nRemarks: {{remarks}}',
   businessMilestone:
     'Business Milestone: {{status}}\nLead: {{leadName}} ({{phone}})\nCourse: {{course}}\nAgreed Fee: ₹{{agreedAmount}} | Paid: ₹{{paidAmount}}\nCounselor: {{assignedTo}}',
+  overtimePoolAlert:
+    '⚠️ After-Hours Lead Routed to System Pool\nNo sales advisor has Overtime enabled for the current window.\nLead: {{leadName}} ({{phone}})\nCourse: {{course}}\nSource: {{source}}\nArrived At (IST): {{arrivedAt}}',
 }
 
 const LEGACY_LOST_REASONS_SIGNATURE = 'Fee / Budget Issue'
@@ -123,6 +141,14 @@ const crmSettingsSchema = new mongoose.Schema(
     allowSalesFinancialEdit: { type: Boolean, default: true },
     outcomeCategories: { type: [outcomeCategorySchema], default: () => DEFAULT_OUTCOME_CATEGORIES },
     lostReasons: { type: [String], default: () => DEFAULT_LOST_REASONS },
+    leadSources: { type: [String], default: () => DEFAULT_LEAD_SOURCES },
+    campaignSourceMappings: [
+      {
+        campaignName: { type: String, required: true, trim: true },
+        source: { type: String, required: true, trim: true },
+        _id: false,
+      },
+    ],
     telegramSettings: {
       enabled: { type: Boolean, default: true },
       events: {
@@ -132,6 +158,7 @@ const crmSettingsSchema = new mongoose.Schema(
         discountApproved: { type: Boolean, default: true },
         discountRejected: { type: Boolean, default: true },
         businessMilestone: { type: Boolean, default: true },
+        overtimePoolAlert: { type: Boolean, default: true },
       },
       templates: {
         newLead: { type: String, default: DEFAULT_TELEGRAM_TEMPLATES.newLead },
@@ -140,6 +167,7 @@ const crmSettingsSchema = new mongoose.Schema(
         discountApproved: { type: String, default: DEFAULT_TELEGRAM_TEMPLATES.discountApproved },
         discountRejected: { type: String, default: DEFAULT_TELEGRAM_TEMPLATES.discountRejected },
         businessMilestone: { type: String, default: DEFAULT_TELEGRAM_TEMPLATES.businessMilestone },
+        overtimePoolAlert: { type: String, default: DEFAULT_TELEGRAM_TEMPLATES.overtimePoolAlert },
       },
     },
   },

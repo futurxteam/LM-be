@@ -3,10 +3,12 @@ import Lead from '../models/Lead.js'
 import User from '../models/User.js'
 import CounselorGroup from '../models/CounselorGroup.js'
 import { wasCounselorPausedAt } from '../utils/counselorUtils.js'
+import { resolveLeadSource, classifyShiftForUser } from '../utils/leadUtils.js'
 import {
   getOrCreateCrmSettings,
   LEAD_STATUSES,
   BUSINESS_STATUSES,
+  DEFAULT_LEAD_SOURCES,
   deriveHeatTierFromStatus,
 } from '../models/CrmSettings.js'
 
@@ -1879,6 +1881,370 @@ export const getResponseSlaReport = async (req, res) => {
         counselors: visibleReps.map(r => ({ id: r._id.toString(), name: r.name })),
         teams: visibleGroups.map(g => ({ id: g._id.toString(), name: g.name })),
       },
+    })
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message })
+  }
+}
+
+/**
+ * Helper to resolve date range window for Demographics & Overtime Reports
+ */
+function resolveReportDateWindow(period = 'till_date', fromDate = '', toDate = '') {
+  const now = new Date()
+  let start = null
+  let end = null
+
+  if (period === 'today') {
+    start = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0)
+    end = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999)
+  } else if (period === 'this_week' || period === 'week') {
+    const day = now.getDay()
+    const diff = day === 0 ? 6 : day - 1
+    start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - diff, 0, 0, 0, 0)
+    end = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999)
+  } else if (period === 'current_month') {
+    start = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0)
+    end = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999)
+  } else if (period === 'last_month') {
+    start = new Date(now.getFullYear(), now.getMonth() - 1, 1, 0, 0, 0, 0)
+    end = new Date(now.getFullYear(), now.getMonth(), 0, 23, 59, 59, 999)
+  } else if (period === 'custom') {
+    if (fromDate) start = new Date(`${fromDate}T00:00:00.000Z`)
+    if (toDate) end = new Date(`${toDate}T23:59:59.999Z`)
+  }
+  return { start, end }
+}
+
+// -------------------------------------------------------------
+// GET /api/stats/demographics - Time-Based & Source-Filtered Demographics Report
+// Shows matching leads, New Leads (NEW LEAD), Source, Campaign, Location, College, Qualification, Age
+// -------------------------------------------------------------
+export const getDemographicsReport = async (req, res) => {
+  try {
+    const scope = await resolveManagerReportScope(req.user)
+    const {
+      period = 'till_date',
+      fromDate = '',
+      toDate = '',
+      source = 'All',
+      onlyNewLeads = 'false',
+    } = req.query
+
+    const settings = await getOrCreateCrmSettings()
+    const mappings = settings?.campaignSourceMappings || []
+    const configuredSources = (settings?.leadSources?.length ? settings.leadSources : DEFAULT_LEAD_SOURCES).filter(
+      s => s && !/^manual(\s+entry)?$/i.test(String(s).trim())
+    )
+
+    const baseQuery = { assignmentStatus: 'ASSIGNED' }
+    if (!scope.isAdmin && scope.allowedRepIds) {
+      baseQuery['assignedTo.repId'] = { $in: scope.allowedRepIds }
+    }
+
+    const { start, end } = resolveReportDateWindow(period, fromDate, toDate)
+    if (start || end) {
+      const timeCond = {}
+      if (start) timeCond.$gte = start
+      if (end) timeCond.$lte = end
+      baseQuery.createdTime = timeCond
+    }
+
+    const rawLeads = await Lead.find(baseQuery)
+      .sort({ createdTime: -1, createdAt: -1 })
+      .select(
+        'fullName phone email age collegeName district state otherState preferredLocation qualification courseProgram platform leadSource sourceDescription campaignName formName formTag leadStatus status assignedTo createdTime createdAt referral'
+      )
+      .lean()
+
+    const discoveredSources = new Set(configuredSources)
+    const enriched = rawLeads.map(l => {
+      const resolvedSource = resolveLeadSource(l, mappings)
+      discoveredSources.add(resolvedSource)
+      const loc =
+        (l.district && l.district !== 'Other' ? l.district : '') ||
+        l.otherState ||
+        (l.preferredLocation && l.preferredLocation !== 'Not Specified' ? l.preferredLocation : '') ||
+        (l.state && l.state !== 'Other' ? l.state : '') ||
+        'Not Specified'
+      return {
+        id: l._id.toString(),
+        fullName: l.fullName,
+        phone: l.phone || '',
+        email: l.email || '',
+        age: l.age ?? null,
+        collegeName: l.collegeName || '',
+        location: loc,
+        qualification: l.qualification || 'Other',
+        courseProgram: l.courseProgram || '',
+        resolvedSource,
+        sourceDescription: l.sourceDescription || '',
+        campaignName: l.campaignName || 'General Campaign',
+        formTag: l.formTag || '',
+        leadStatus: l.leadStatus || 'NEW LEAD',
+        isNewLead: (l.leadStatus || 'NEW LEAD') === 'NEW LEAD',
+        isContacted: l.status === 'Contacted',
+        isConverted: ['CONVERTED BUSINESS', 'ONBOARDED BUSINESS'].includes(l.leadStatus),
+        assignedRepName: l.assignedTo?.repName || 'Unassigned',
+        createdTime: l.createdTime || l.createdAt,
+      }
+    })
+
+    // Filter by Source & optional New Leads only
+    let filtered = enriched
+    if (source && source !== 'All') {
+      const srcLower = String(source).trim().toLowerCase()
+      filtered = filtered.filter(l => l.resolvedSource.toLowerCase() === srcLower)
+    }
+    if (onlyNewLeads === 'true') {
+      filtered = filtered.filter(l => l.isNewLead)
+    }
+
+    const totalLeads = filtered.length
+    const newLeadsList = filtered.filter(l => l.isNewLead)
+    const newLeadsCount = newLeadsList.length
+    const contactedCount = filtered.filter(l => l.isContacted).length
+    const convertedCount = filtered.filter(l => l.isConverted).length
+
+    const groupCount = (items, keyFn) => {
+      const map = new Map()
+      for (const item of items) {
+        const key = keyFn(item) || 'Not Specified'
+        if (!map.has(key)) {
+          map.set(key, { name: key, total: 0, newLeads: 0, contacted: 0, converted: 0 })
+        }
+        const entry = map.get(key)
+        entry.total++
+        if (item.isNewLead) entry.newLeads++
+        if (item.isContacted) entry.contacted++
+        if (item.isConverted) entry.converted++
+      }
+      return Array.from(map.values())
+        .map(e => ({
+          ...e,
+          percentage: totalLeads > 0 ? Math.round((e.total / totalLeads) * 100) : 0,
+          contactRate: e.total > 0 ? Math.round((e.contacted / e.total) * 100) : 0,
+        }))
+        .sort((a, b) => b.total - a.total)
+    }
+
+    const sourceBreakdown = groupCount(enriched, l => l.resolvedSource)
+    const campaignBreakdown = groupCount(filtered, l => l.campaignName).map(c => {
+      const sample = filtered.find(l => l.campaignName === c.name)
+      return { ...c, source: sample?.resolvedSource || 'Other' }
+    })
+    const locationBreakdown = groupCount(filtered, l => l.location)
+    const qualificationBreakdown = groupCount(filtered, l => l.qualification)
+    const collegeBreakdown = groupCount(
+      filtered.filter(l => l.collegeName),
+      l => l.collegeName
+    )
+    const ageGroupBreakdown = groupCount(filtered, l => {
+      if (!l.age) return 'Not Specified'
+      if (l.age < 20) return 'Under 20'
+      if (l.age <= 25) return '20 – 25'
+      if (l.age <= 30) return '26 – 30'
+      return '31+'
+    })
+
+    res.status(200).json({
+      success: true,
+      meta: { period, source, isAdmin: scope.isAdmin, isManager: scope.isManager },
+      availableSources: Array.from(discoveredSources),
+      summary: {
+        totalLeads,
+        newLeadsCount,
+        contactedCount,
+        convertedCount,
+        contactRate: totalLeads > 0 ? Math.round((contactedCount / totalLeads) * 100) : 0,
+        conversionRate: totalLeads > 0 ? Math.round((convertedCount / totalLeads) * 100) : 0,
+      },
+      sourceBreakdown,
+      campaignBreakdown,
+      locationBreakdown,
+      qualificationBreakdown,
+      collegeBreakdown,
+      ageGroupBreakdown,
+      leads: filtered.slice(0, 200),
+      newLeads: newLeadsList.slice(0, 200),
+    })
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message })
+  }
+}
+
+// -------------------------------------------------------------
+// GET /api/stats/overtime-report - Per-Sales-Rep Normal vs Overtime vs Other Hours Report
+// Dynamically detects Normal, Overtime, and Other Hours using each rep's configured shiftSchedule
+// -------------------------------------------------------------
+export const getOvertimeReport = async (req, res) => {
+  try {
+    const scope = await resolveManagerReportScope(req.user)
+    const { period = 'till_date', fromDate = '', toDate = '' } = req.query
+
+    const repFilter = { role: { $in: ['sales', 'manager'] }, active: { $ne: false } }
+    if (!scope.isAdmin && scope.allowedRepIds) {
+      repFilter._id = { $in: scope.allowedRepIds }
+    }
+    const reps = await User.find(repFilter)
+      .select('name email role title groupId receiveLeads shiftSchedule')
+      .lean()
+    const repMap = new Map(reps.map(r => [r._id.toString(), r]))
+
+    const { start, end } = resolveReportDateWindow(period, fromDate, toDate)
+    const timeFilter = {}
+    if (start || end) {
+      timeFilter.createdTime = {}
+      if (start) timeFilter.createdTime.$gte = start
+      if (end) timeFilter.createdTime.$lte = end
+    }
+
+    const assignedFilter = { assignmentStatus: 'ASSIGNED', ...timeFilter }
+    if (!scope.isAdmin && scope.allowedRepIds) {
+      assignedFilter['assignedTo.repId'] = { $in: scope.allowedRepIds }
+    }
+
+    const [assignedLeads, poolAfterHoursLeads] = await Promise.all([
+      Lead.find(assignedFilter)
+        .select('fullName phone courseProgram leadSource platform leadStatus status assignedTo assignmentShiftType createdTime createdAt')
+        .sort({ createdTime: -1 })
+        .lean(),
+      scope.isAdmin
+        ? Lead.find({ assignmentStatus: 'UNASSIGNED', assignmentShiftType: 'Pool', ...timeFilter })
+            .select('fullName phone courseProgram leadSource platform createdTime createdAt')
+            .sort({ createdTime: -1 })
+            .lean()
+        : Promise.resolve([]),
+    ])
+
+    const repStatsMap = new Map()
+    for (const r of reps) {
+      const idStr = r._id.toString()
+      repStatsMap.set(idStr, {
+        repId: idStr,
+        name: r.name,
+        title: r.title || 'Admissions Counselor',
+        shiftSchedule: {
+          normalStart: r.shiftSchedule?.normalStart || '09:00',
+          normalEnd: r.shiftSchedule?.normalEnd || '17:00',
+          overtimeEnabled: Boolean(r.shiftSchedule?.overtimeEnabled),
+          overtimeStart: r.shiftSchedule?.overtimeStart || '17:00',
+          overtimeEnd: r.shiftSchedule?.overtimeEnd || '20:00',
+        },
+        totalLeads: 0,
+        normalLeads: 0,
+        normalContacted: 0,
+        overtimeLeads: 0,
+        overtimeContacted: 0,
+        overtimeConverted: 0,
+        otherHoursLeads: 0,
+        otherHoursContacted: 0,
+        leads: [],
+      })
+    }
+
+    const summary = {
+      totalAssigned: 0,
+      normalCount: 0,
+      normalContacted: 0,
+      overtimeCount: 0,
+      overtimeContacted: 0,
+      overtimeConverted: 0,
+      otherHoursCount: 0,
+      otherHoursContacted: 0,
+      poolAfterHoursCount: poolAfterHoursLeads.length,
+    }
+
+    const overtimeLeadLog = []
+
+    for (const l of assignedLeads) {
+      const repIdStr = l.assignedTo?.repId ? String(l.assignedTo.repId) : ''
+      if (!repIdStr) continue
+      const repObj = repMap.get(repIdStr)
+      if (!repStatsMap.has(repIdStr)) continue
+
+      const assignedAt = l.assignedTo?.assignedAt || l.createdTime || l.createdAt || new Date()
+      // Use explicit shiftType if recorded as Overtime, otherwise dynamically classify via rep's configured schedule
+      const detectedShift =
+        l.assignmentShiftType === 'Overtime'
+          ? 'Overtime'
+          : classifyShiftForUser(assignedAt, repObj?.shiftSchedule)
+
+      const isContacted = l.status === 'Contacted'
+      const isConverted = ['CONVERTED BUSINESS', 'ONBOARDED BUSINESS'].includes(l.leadStatus)
+      const stat = repStatsMap.get(repIdStr)
+
+      stat.totalLeads++
+      summary.totalAssigned++
+
+      if (detectedShift === 'Normal') {
+        stat.normalLeads++
+        summary.normalCount++
+        if (isContacted) {
+          stat.normalContacted++
+          summary.normalContacted++
+        }
+      } else if (detectedShift === 'Overtime') {
+        stat.overtimeLeads++
+        summary.overtimeCount++
+        if (isContacted) {
+          stat.overtimeContacted++
+          summary.overtimeContacted++
+        }
+        if (isConverted) {
+          stat.overtimeConverted++
+          summary.overtimeConverted++
+        }
+      } else {
+        stat.otherHoursLeads++
+        summary.otherHoursCount++
+        if (isContacted) {
+          stat.otherHoursContacted++
+          summary.otherHoursContacted++
+        }
+      }
+
+      const row = {
+        id: l._id.toString(),
+        fullName: l.fullName,
+        phone: l.phone || '',
+        courseProgram: l.courseProgram || '',
+        source: l.leadSource || l.platform || 'Other',
+        leadStatus: l.leadStatus || 'NEW LEAD',
+        assignedRepName: repObj?.name || l.assignedTo?.repName || 'Counselor',
+        assignedAt,
+        shiftBucket: detectedShift,
+        isContacted,
+        isConverted,
+      }
+      stat.leads.push(row)
+      if (detectedShift === 'Overtime' || detectedShift === 'Other') {
+        overtimeLeadLog.push(row)
+      }
+    }
+
+    const bySalesRep = Array.from(repStatsMap.values())
+      .map(s => ({
+        ...s,
+        normalContactRate: s.normalLeads > 0 ? Math.round((s.normalContacted / s.normalLeads) * 100) : 0,
+        overtimeContactRate: s.overtimeLeads > 0 ? Math.round((s.overtimeContacted / s.overtimeLeads) * 100) : 0,
+        otherHoursContactRate: s.otherHoursLeads > 0 ? Math.round((s.otherHoursContacted / s.otherHoursLeads) * 100) : 0,
+        leads: s.leads.slice(0, 100),
+      }))
+      .sort((a, b) => b.overtimeLeads - a.overtimeLeads || b.totalLeads - a.totalLeads)
+
+    res.status(200).json({
+      success: true,
+      meta: { period, timezone: 'IST (UTC+5:30)', isAdmin: scope.isAdmin, isManager: scope.isManager },
+      summary: {
+        ...summary,
+        normalContactRate: summary.normalCount > 0 ? Math.round((summary.normalContacted / summary.normalCount) * 100) : 0,
+        overtimeContactRate: summary.overtimeCount > 0 ? Math.round((summary.overtimeContacted / summary.overtimeCount) * 100) : 0,
+        otherHoursContactRate: summary.otherHoursCount > 0 ? Math.round((summary.otherHoursContacted / summary.otherHoursCount) * 100) : 0,
+      },
+      bySalesRep,
+      overtimeLeadLog: overtimeLeadLog.slice(0, 200),
+      poolAfterHoursLeads: poolAfterHoursLeads.slice(0, 100).map(l => ({ ...l, id: l._id.toString() })),
     })
   } catch (error) {
     res.status(500).json({ success: false, message: error.message })

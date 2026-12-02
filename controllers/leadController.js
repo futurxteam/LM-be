@@ -1,4 +1,5 @@
 import mongoose from 'mongoose'
+import * as XLSX from 'xlsx'
 import Lead from '../models/Lead.js'
 import User from '../models/User.js'
 import MetaIntegration from '../models/MetaIntegration.js'
@@ -11,6 +12,7 @@ import {
   getOrCreateCrmSettings,
   LEAD_STATUSES,
   BUSINESS_STATUSES,
+  FOLLOWUP_EXEMPT_STATUSES,
   INQUIRY_INTENT_STATUSES,
   deriveHeatTierFromStatus,
 } from '../models/CrmSettings.js'
@@ -19,6 +21,7 @@ import { parseLeadsData, sanitizePhone } from '../utils/leadParser.js'
 import { allocateLead } from '../services/allocationService.js'
 import { isCounselorPaused } from '../utils/counselorUtils.js'
 import { notifyTelegramEvent, formatMoneyIN } from '../services/telegramService.js'
+import { findDuplicateLeadByPhone, normalizePhone, resolveLeadSource, getIstClock } from '../utils/leadUtils.js'
 
 /**
  * Escape special regex characters so phone numbers with '+' or symbols never crash RegExp
@@ -237,6 +240,19 @@ export async function applyLifecycleUpdate(lead, payload, actor, settings) {
     return {
       error: 'Lost Reason is mandatory when marking a lead as LOST.',
       statusCode: 400,
+    }
+  }
+
+  // Mandatory Follow-Up (callbackAt) on every step EXCEPT Non Prospect, Lost, Converted Business, and Onboarded Business
+  const isCallbackExempt = FOLLOWUP_EXEMPT_STATUSES.includes(nextStatus)
+  const isStepAction = Boolean(matchedCategory || requestedStatus) && !payload.skipCallbackCheck
+  if (isStepAction && !isCallbackExempt) {
+    const parsedCallback = callbackAt ? new Date(callbackAt) : null
+    if (!parsedCallback || Number.isNaN(parsedCallback.getTime())) {
+      return {
+        error: 'Next Follow-Up date & time is mandatory for this stage (exempt only for Non Prospect, Lost, Converted Business, and Onboarded Business).',
+        statusCode: 400,
+      }
     }
   }
 
@@ -909,8 +925,31 @@ export const getLeads = async (req, res) => {
       queryExec = queryExec.skip(skip).limit(pageSize)
     }
 
-    const leads = await queryExec.lean()
-    const formatted = leads.map(l => sanitizeLeadForRole(l, callerRole))
+    const [leads, settings, metaDoc] = await Promise.all([
+      queryExec.lean(),
+      getOrCreateCrmSettings(),
+      MetaIntegration.findOne().select('selectedForms').lean(),
+    ])
+    const mappings = settings?.campaignSourceMappings || []
+    const formTagById = new Map()
+    const formTagByName = new Map()
+    ;(metaDoc?.selectedForms || []).forEach(f => {
+      const tag = String(f.formTag || '').trim()
+      if (!tag) return
+      if (f.formId) formTagById.set(String(f.formId), tag)
+      if (f.formName) formTagByName.set(String(f.formName).trim().toLowerCase(), tag)
+    })
+
+    const formatted = leads.map(l => {
+      const clean = sanitizeLeadForRole(l, callerRole)
+      clean.resolvedSource = resolveLeadSource(l, mappings)
+      if (!clean.formTag) {
+        const byId = l.formId ? formTagById.get(String(l.formId)) : ''
+        const byName = l.formName ? formTagByName.get(String(l.formName).trim().toLowerCase()) : ''
+        clean.formTag = byId || byName || ''
+      }
+      return clean
+    })
 
     if (isPaginated) {
       return res.status(200).json({
@@ -2414,6 +2453,7 @@ export const createLead = async (req, res) => {
       phone,
       email,
       qualification,
+      collegeName,
       age,
       state,
       otherState,
@@ -2421,6 +2461,8 @@ export const createLead = async (req, res) => {
       courseProgram,
       courseVariant,
       customerCategory,
+      leadSource,
+      sourceDescription,
       assignMode,
       assignedTo,
       groupId,
@@ -2436,6 +2478,39 @@ export const createLead = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Name is required' })
     }
 
+    const cleanPhone = sanitizePhone(phone || '')
+    const normPhone = normalizePhone(cleanPhone)
+    if (!normPhone || normPhone.length < 7) {
+      return res.status(400).json({ success: false, message: 'A valid phone number is required.' })
+    }
+
+    // Strict phone-based duplicate prevention
+    const duplicateLead = await findDuplicateLeadByPhone(cleanPhone)
+    if (duplicateLead) {
+      return res.status(409).json({
+        success: false,
+        code: 'DUPLICATE_PHONE',
+        message: `Lead already exists with this phone number (${duplicateLead.fullName} • Stage: ${duplicateLead.leadStatus || 'NEW LEAD'}${duplicateLead.assignedTo?.repName ? ` • Assigned to ${duplicateLead.assignedTo.repName}` : ''}).`,
+        existingLead: duplicateLead,
+      })
+    }
+
+    // Validate Lead Source (Manual is NOT an allowed source; Other requires description)
+    const rawSource = String(leadSource || '').trim()
+    if (!rawSource || /^manual(\s+entry)?$/i.test(rawSource)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please select a valid Lead Source (e.g., College, Workshop, Instagram, Facebook, Referral, or Other).',
+      })
+    }
+    const cleanSourceDesc = String(sourceDescription || '').trim()
+    if (rawSource.toLowerCase() === 'other' && !cleanSourceDesc) {
+      return res.status(400).json({
+        success: false,
+        message: 'Please enter a Source Description when "Other" is selected.',
+      })
+    }
+
     // Determine Assignment based on role:
     // - Sales advisor: strictly assigned to themselves (their own lead)
     // - Manager: can assign to themselves or members in their team
@@ -2443,6 +2518,8 @@ export const createLead = async (req, res) => {
     let leadAssignmentStatus = 'UNASSIGNED'
     let leadAssignedTo = null
     let leadGroupId = groupId || null
+    let leadShiftType = 'Manual'
+    let overtimePoolTriggered = false
 
     const isCallerAdmin = req.user?.role === 'admin'
     const isCallerManager = Boolean(req.user?.isGroupManager) || req.user?.role === 'manager'
@@ -2486,6 +2563,7 @@ export const createLead = async (req, res) => {
       leadAssignmentStatus = 'UNASSIGNED'
       leadAssignedTo = null
       leadGroupId = null
+      leadShiftType = 'Pool'
     } else if (assignedTo && (assignedTo.repId || assignedTo.id)) {
       const repId = assignedTo.repId || assignedTo.id
       const counselor = await User.findById(repId)
@@ -2498,11 +2576,13 @@ export const createLead = async (req, res) => {
       }
       leadGroupId = counselor?.groupId || groupId || null
     } else {
-      // Automatic capacity-aware round-robin assignment (falls back to System Pool if no eligible users exist)
+      // Automatic shift-aware & capacity-aware round-robin assignment
       const allocation = await allocateLead(formId)
       leadAssignedTo = allocation.assignedTo || null
       leadAssignmentStatus = leadAssignedTo ? (allocation.assignmentStatus || 'ASSIGNED') : 'UNASSIGNED'
       leadGroupId = allocation.groupId || null
+      leadShiftType = allocation.shiftType || (leadAssignedTo ? 'Normal' : 'Pool')
+      overtimePoolTriggered = allocation.poolReason === 'no_overtime_rep'
     }
 
     const cleanProgram = courseProgram || 'Healthcare Management'
@@ -2516,9 +2596,11 @@ export const createLead = async (req, res) => {
     const newLead = new Lead({
       metaLeadId: `manual_${Date.now()}`,
       fullName: nameVal,
-      phone: sanitizePhone(phone || ''),
+      phone: cleanPhone,
+      normalizedPhone: normPhone,
       email: (email || '').toLowerCase().trim(),
       qualification: qualification || 'Degree',
+      collegeName: String(collegeName || '').trim(),
       age: age ? Number(age) : null,
       state: cleanState,
       otherState: cleanOtherState,
@@ -2530,11 +2612,14 @@ export const createLead = async (req, res) => {
       preferredLocation: resolvedLocation,
       learningMode: 'Flexible',
       careerRole: 'Hospital Administration',
-      platform: 'Manual Entry',
-      campaignName: 'Direct Admission / Manual Typing',
+      platform: rawSource,
+      leadSource: rawSource,
+      sourceDescription: rawSource.toLowerCase() === 'other' ? cleanSourceDesc : '',
+      campaignName: rawSource === 'Other' && cleanSourceDesc ? `Other: ${cleanSourceDesc}` : `${rawSource} Lead`,
       adsetName: 'Inbound Enquiry',
-      adName: 'Manual Entry',
-      formName: 'Manual Admission Form',
+      adName: rawSource,
+      formName: `${rawSource} Lead Form`,
+      assignmentShiftType: leadShiftType,
       createdTime: new Date(),
 
       assignmentStatus: leadAssignmentStatus,
@@ -2573,6 +2658,20 @@ export const createLead = async (req, res) => {
     })
 
     const saved = await newLead.save()
+
+    if (overtimePoolTriggered) {
+      notifyTelegramEvent(
+        'overtimePoolAlert',
+        {
+          leadName: saved.fullName,
+          phone: saved.phone || 'N/A',
+          course: saved.courseProgram || 'Not Specified',
+          source: saved.leadSource || saved.platform || 'Direct',
+          arrivedAt: getIstClock(saved.createdTime || new Date()).formatted,
+        },
+        { includeAdmins: true }
+      )
+    }
 
     // When lead is saved with a referral, register student in Student DB (if LMS) and save Referral doc
     if (referralData && referralData.hasReferral) {
@@ -3030,5 +3129,234 @@ export const resetLeadDatabase = async (req, res) => {
     })
   } catch (error) {
     res.status(500).json({ success: false, message: error.message })
+  }
+}
+
+// -------------------------------------------------------------
+// GET /api/leads/college-template - Downloadable Excel template for Bulk College Upload
+// -------------------------------------------------------------
+export const downloadCollegeTemplate = async (req, res) => {
+  try {
+    const sampleRows = [
+      {
+        'Full Name': 'Ananya Krishnan',
+        Phone: '9876543210',
+        Email: 'ananya@example.com',
+        Age: 21,
+        'College Name': 'St. Teresa College Ernakulam',
+        'District / Location': 'Ernakulam',
+        State: 'Kerala',
+        'Course Interested': 'Healthcare Management',
+        Qualification: 'B.Sc Nursing',
+        Notes: 'Final year student interested in Hospital Admin',
+      },
+    ]
+    const ws = XLSX.utils.json_to_sheet(sampleRows)
+    ws['!cols'] = [
+      { wch: 24 },
+      { wch: 16 },
+      { wch: 26 },
+      { wch: 8 },
+      { wch: 30 },
+      { wch: 22 },
+      { wch: 16 },
+      { wch: 26 },
+      { wch: 20 },
+      { wch: 34 },
+    ]
+    const wb = XLSX.utils.book_new()
+    XLSX.utils.book_append_sheet(wb, ws, 'College Leads Template')
+    const buffer = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' })
+
+    res.setHeader(
+      'Content-Type',
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    )
+    res.setHeader(
+      'Content-Disposition',
+      'attachment; filename="Futureace-College-Leads-Template.xlsx"'
+    )
+    res.send(buffer)
+  } catch (error) {
+    res.status(500).json({ success: false, message: `Failed to generate template: ${error.message}` })
+  }
+}
+
+// -------------------------------------------------------------
+// POST /api/leads/upload-college - Bulk Excel upload for College/Custom source with Dedup + Round-Robin
+// -------------------------------------------------------------
+export const uploadCollegeLeads = async (req, res) => {
+  try {
+    if (!req.file || !req.file.buffer) {
+      return res.status(400).json({ success: false, message: 'Please select an Excel (.xlsx / .csv) file to upload.' })
+    }
+
+    const rawSource = String(req.body?.leadSource || 'College').trim()
+    const cleanSource = /^manual(\s+entry)?$/i.test(rawSource) || !rawSource ? 'College' : rawSource
+    const autoAssign = req.body?.autoAssign !== 'false' && req.body?.autoAssign !== false
+    const isAdmin = req.user?.role === 'admin'
+    const managerGroupId = !isAdmin && req.user?.groupId ? req.user.groupId : null
+
+    const workbook = XLSX.read(req.file.buffer, { type: 'buffer' })
+    const sheetName = workbook.SheetNames[0]
+    if (!sheetName) {
+      return res.status(400).json({ success: false, message: 'Uploaded spreadsheet is empty.' })
+    }
+    const rawRows = XLSX.utils.sheet_to_json(workbook.Sheets[sheetName], { defval: '' })
+    if (!rawRows || rawRows.length === 0) {
+      return res.status(400).json({ success: false, message: 'No rows found in the uploaded spreadsheet.' })
+    }
+
+    const pickCol = (row, keys) => {
+      for (const k of Object.keys(row)) {
+        const lk = k.trim().toLowerCase()
+        if (keys.some(match => lk === match || lk.includes(match))) {
+          const val = String(row[k] ?? '').trim()
+          if (val) return val
+        }
+      }
+      return ''
+    }
+
+    let importedCount = 0
+    let duplicateCount = 0
+    let invalidCount = 0
+    let assignedCount = 0
+    let poolCount = 0
+    const seenPhonesInBatch = new Set()
+    const assignedBreakdown = {}
+    const skippedDetails = []
+
+    for (let i = 0; i < rawRows.length; i++) {
+      const row = rawRows[i]
+      const fullName = pickCol(row, ['full name', 'student name', 'name'])
+      const rawPhone = pickCol(row, ['phone', 'mobile', 'contact', 'whatsapp'])
+      const email = pickCol(row, ['email', 'mail'])
+      const ageStr = pickCol(row, ['age'])
+      const collegeName = pickCol(row, ['college', 'institution', 'university', 'campus'])
+      const district = pickCol(row, ['district', 'location', 'city', 'place'])
+      const state = pickCol(row, ['state'])
+      const courseProgram = pickCol(row, ['course', 'program']) || 'Healthcare Management'
+      const qualification = pickCol(row, ['qualification', 'degree', 'education']) || 'College Student'
+      const notes = pickCol(row, ['notes', 'remarks', 'comment'])
+
+      const cleanPhone = sanitizePhone(rawPhone)
+      const normPhone = normalizePhone(cleanPhone)
+
+      if (!fullName || !normPhone || normPhone.length < 7) {
+        invalidCount++
+        continue
+      }
+
+      if (seenPhonesInBatch.has(normPhone)) {
+        duplicateCount++
+        skippedDetails.push({ row: i + 2, fullName, phone: cleanPhone, reason: 'Duplicate in file' })
+        continue
+      }
+
+      const existing = await findDuplicateLeadByPhone(cleanPhone)
+      if (existing) {
+        duplicateCount++
+        skippedDetails.push({
+          row: i + 2,
+          fullName,
+          phone: cleanPhone,
+          reason: `Already exists (${existing.fullName})`,
+        })
+        continue
+      }
+
+      seenPhonesInBatch.add(normPhone)
+
+      let allocation = { assignmentStatus: 'UNASSIGNED', assignedTo: null, groupId: managerGroupId, shiftType: 'Pool' }
+      if (autoAssign) {
+        allocation = await allocateLead(null, {
+          bypassMetaFormGate: true,
+          groupId: managerGroupId,
+        })
+      }
+
+      const ageNum = ageStr && !Number.isNaN(Number(ageStr)) ? Number(ageStr) : null
+      const resolvedLocation = district || state || 'Not Specified'
+
+      const newLead = new Lead({
+        metaLeadId: `college_xlsx_${Date.now()}_${i}`,
+        fullName,
+        phone: cleanPhone,
+        normalizedPhone: normPhone,
+        email: email.toLowerCase(),
+        age: ageNum,
+        collegeName,
+        qualification,
+        district,
+        state,
+        preferredLocation: resolvedLocation,
+        courseProgram,
+        customerCategory: 'Ongoing Student',
+        platform: cleanSource,
+        leadSource: cleanSource,
+        campaignName: collegeName ? `${cleanSource} — ${collegeName}` : `${cleanSource} Bulk Excel Upload`,
+        formName: `${cleanSource} Bulk Excel Upload`,
+        assignmentShiftType: allocation.shiftType || (allocation.assignedTo ? 'Normal' : 'Pool'),
+        createdTime: new Date(),
+        assignmentStatus: allocation.assignedTo ? 'ASSIGNED' : 'UNASSIGNED',
+        assignedTo: allocation.assignedTo || null,
+        initialAdvisor: allocation.assignedTo || null,
+        groupId: allocation.groupId || managerGroupId || null,
+        leadStatus: 'NEW LEAD',
+        status: 'Not Contacted',
+        subStatus: allocation.assignedTo ? 'Assigned - Pending First Call' : 'New Lead In Pool',
+        notes: [
+          {
+            text:
+              `Imported via ${cleanSource} Excel Upload` +
+              (collegeName ? ` • College: ${collegeName}` : '') +
+              (notes ? ` • ${notes}` : ''),
+            author: req.user?.name || 'Admin',
+            status: 'Not Contacted',
+            subStatus: allocation.assignedTo ? 'Assigned - Pending First Call' : 'New Lead In Pool',
+            timestamp: new Date(),
+          },
+        ],
+      })
+
+      const saved = await newLead.save()
+      importedCount++
+
+      if (allocation.assignedTo?.repName) {
+        assignedCount++
+        assignedBreakdown[allocation.assignedTo.repName] =
+          (assignedBreakdown[allocation.assignedTo.repName] || 0) + 1
+      } else {
+        poolCount++
+        if (allocation.poolReason === 'no_overtime_rep' && poolCount === 1) {
+          notifyTelegramEvent(
+            'overtimePoolAlert',
+            {
+              leadName: `${saved.fullName} (Bulk ${cleanSource} Upload)`,
+              phone: saved.phone,
+              course: saved.courseProgram || 'Not Specified',
+              source: cleanSource,
+              arrivedAt: getIstClock(new Date()).formatted,
+            },
+            { includeAdmins: true }
+          )
+        }
+      }
+    }
+
+    res.status(200).json({
+      success: true,
+      message: `Imported ${importedCount} ${cleanSource} lead(s) (${assignedCount} assigned via Round-Robin, ${poolCount} in Pool, ${duplicateCount} phone duplicates skipped${invalidCount ? `, ${invalidCount} invalid rows` : ''}).`,
+      importedCount,
+      assignedCount,
+      poolCount,
+      duplicateCount,
+      invalidCount,
+      assignedBreakdown,
+      skippedDetails: skippedDetails.slice(0, 25),
+    })
+  } catch (error) {
+    res.status(500).json({ success: false, message: `College Excel upload failed: ${error.message}` })
   }
 }

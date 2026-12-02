@@ -20,8 +20,10 @@ import {
   bulkDeleteLeads,
   createLead,
   resetLeadDatabase,
+  downloadCollegeTemplate,
+  uploadCollegeLeads,
 } from '../controllers/leadController.js'
-import { requireAdmin, requireAuth } from '../middleware/authMiddleware.js'
+import { requireAdmin, requireAdminOrManager, requireAuth } from '../middleware/authMiddleware.js'
 
 const router = express.Router()
 
@@ -57,6 +59,8 @@ router.get('/schedule', getFollowupSchedule)
 router.get('/reps', getSalesRepsList)
 
 // Create & Ingestion
+router.get('/college-template', downloadCollegeTemplate)
+router.post('/upload-college', requireAdminOrManager, upload.single('file'), uploadCollegeLeads)
 router.post('/', createLead)
 router.post('/upload', requireAdmin, upload.single('file'), uploadLeads)
 router.post('/paste', requireAdmin, pasteLeads)

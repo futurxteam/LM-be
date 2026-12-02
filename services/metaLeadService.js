@@ -4,6 +4,8 @@ import Lead from '../models/Lead.js'
 import { extractLeadFromRow, sanitizePhone } from '../utils/leadParser.js'
 import { allocateLead } from './allocationService.js'
 import { notifyTelegramEvent } from './telegramService.js'
+import { getOrCreateCrmSettings } from '../models/CrmSettings.js'
+import { findDuplicateLeadByPhone, normalizePhone, resolveLeadSource } from '../utils/leadUtils.js'
 
 /**
  * Send alert message to Telegram Bot if enabled
@@ -139,6 +141,8 @@ export async function syncMetaLeads(manualToken, manualPageId, forceFullSync = f
   let totalNewLeadsCount = 0
   let totalDuplicatesCount = 0
   const newlyIngestedLeads = []
+  const crmSettings = await getOrCreateCrmSettings()
+  const campaignSourceMappings = crmSettings?.campaignSourceMappings || []
 
   // Incremental sync filter: only fetch leads created after last successful sync or form activation
   const globalSyncTime = config?.lastSuccessfulSyncAt || new Date()
@@ -196,18 +200,21 @@ export async function syncMetaLeads(manualToken, manualPageId, forceFullSync = f
 
         const cleanPhone = sanitizePhone(parsed.phone)
 
-        // Deduplication check: check metaLeadId or exact phone
-        const existing = await Lead.findOne({
-          $or: [
-            { metaLeadId: parsed.metaLeadId },
-            ...(cleanPhone ? [{ phone: cleanPhone, metaLeadId: { $ne: null } }] : []),
-          ],
-        })
+        // Deduplication check: check metaLeadId or normalized last-10-digit phone
+        const existingByMeta = parsed.metaLeadId
+          ? await Lead.findOne({ metaLeadId: parsed.metaLeadId }).select('_id').lean()
+          : null
+        const existingByPhone = !existingByMeta && cleanPhone ? await findDuplicateLeadByPhone(cleanPhone) : null
 
-        if (existing) {
+        if (existingByMeta || existingByPhone) {
           totalDuplicatesCount++
           continue
         }
+
+        const resolvedSource = resolveLeadSource(
+          { campaignName: parsed.campaignName || form.campaignName, platform: parsed.platform || 'Instagram' },
+          campaignSourceMappings
+        )
 
         // NOTE: Auto round-robin is strictly reserved for live Webhook events (metaWebhookController).
         // Manual/polled sync puts leads as UNASSIGNED in the pool for admin review.
@@ -215,6 +222,7 @@ export async function syncMetaLeads(manualToken, manualPageId, forceFullSync = f
           metaLeadId: parsed.metaLeadId,
           fullName: parsed.fullName,
           phone: cleanPhone || parsed.phone,
+          normalizedPhone: normalizePhone(cleanPhone || parsed.phone),
           email: parsed.email,
           qualification: parsed.qualification || 'Degree',
           age: parsed.age || null,
@@ -229,10 +237,13 @@ export async function syncMetaLeads(manualToken, manualPageId, forceFullSync = f
           interestReason: parsed.interestReason,
           careerRole: parsed.careerRole,
           platform: parsed.platform || 'Instagram',
-          campaignName: parsed.campaignName || 'Meta Ads Campaign',
+          leadSource: resolvedSource,
+          campaignName: parsed.campaignName || form.campaignName || 'Meta Ads Campaign',
           adsetName: parsed.adsetName,
           adName: parsed.adName,
+          formId: String(form.formId || ''),
           formName: form.formName,
+          formTag: String(form.formTag || '').trim(),
           createdTime: parsed.createdTime ? new Date(parsed.createdTime) : new Date(),
           assignmentStatus: 'UNASSIGNED',
           assignedTo: null,

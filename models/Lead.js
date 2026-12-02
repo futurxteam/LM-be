@@ -117,8 +117,10 @@ const leadSchema = new mongoose.Schema(
     metaLeadId: { type: String, index: true },
     fullName: { type: String, required: true, trim: true },
     phone: { type: String, index: true, trim: true },
+    normalizedPhone: { type: String, index: true, default: '' },
     email: { type: String, lowercase: true, trim: true },
     qualification: { type: String, default: 'Degree' },
+    collegeName: { type: String, default: '', trim: true },
     age: { type: Number, default: null },
     state: { type: String, default: '' },
     otherState: { type: String, default: '' },
@@ -132,10 +134,22 @@ const leadSchema = new mongoose.Schema(
     interestReason: { type: String, default: '' },
     careerRole: { type: String, default: 'Hospital Administration' },
     platform: { type: String, default: 'Meta' },
+    leadSource: { type: String, default: '', index: true, trim: true },
+    sourceDescription: { type: String, default: '', trim: true },
     campaignName: { type: String, default: 'Healthcare Management Lead Campaign' },
     adsetName: { type: String, default: '' },
     adName: { type: String, default: '' },
+    formId: { type: String, default: '', index: true },
     formName: { type: String, default: 'Healthcare Management Form' },
+    formTag: { type: String, default: '', index: true, trim: true },
+    publicFormId: { type: mongoose.Schema.Types.ObjectId, ref: 'PublicFormLink', default: null, index: true },
+    publicFormName: { type: String, default: '' },
+    assignmentShiftType: {
+      type: String,
+      enum: ['Normal', 'Overtime', 'Other', 'Pool', 'Manual', ''],
+      default: '',
+      index: true,
+    },
     createdTime: { type: Date, default: Date.now },
     customFields: { type: mongoose.Schema.Types.Mixed, default: {} },
 
@@ -280,5 +294,12 @@ const leadSchema = new mongoose.Schema(
 
 // Compound index for fast deduplication checks
 leadSchema.index({ phone: 1, email: 1 })
+
+leadSchema.pre('save', function () {
+  if (this.phone) {
+    const digits = String(this.phone).replace(/\D/g, '')
+    this.normalizedPhone = digits.length >= 10 ? digits.slice(-10) : digits
+  }
+})
 
 export default mongoose.models.Lead || mongoose.model('Lead', leadSchema)
