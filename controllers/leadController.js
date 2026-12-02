@@ -139,7 +139,7 @@ async function pickRoundRobinCounselor(excludeRepId = null) {
           { 'assignedTo.repId': rep._id },
           { 'assignedTo.repId': String(rep._id) },
         ],
-        leadStatus: { $ne: 'LOST' },
+        leadStatus: { $nin: ['CONVERTED BUSINESS', 'ONBOARDED BUSINESS', 'LOST', 'NON PROSPECT'] },
         isDropped: { $ne: true },
         isCompleted: { $ne: true },
         isCycleEnded: { $ne: true },
