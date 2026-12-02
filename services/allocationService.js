@@ -2,18 +2,17 @@ import MetaIntegration from '../models/MetaIntegration.js'
 import User from '../models/User.js'
 import Lead from '../models/Lead.js'
 import CounselorGroup from '../models/CounselorGroup.js'
-import { getOrCreateCrmSettings } from '../models/CrmSettings.js'
 import { isCounselorPaused } from '../utils/counselorUtils.js'
 import { getIstClock, findActiveTimeSetForUser } from '../utils/leadUtils.js'
 
 /**
  * Capacity-Aware & Shift-Aware Round-Robin Lead Allocation Engine
  * - Supports both Meta Form routing (formId) and Direct/Public/Bulk routing ({ bypassMetaFormGate: true }).
- * - Master Shift Routing Toggle (CrmSettings.shiftRoutingEnabled, default FALSE):
- *   - When OFF (default): Routes 24/7 to all active, non-paused eligible counselors via capacity round-robin.
- *   - When ON: Routes ONLY to eligible counselors who have an enabled Time Set covering the current IST time.
- *     If zero counselors have an active Time Set right now, places lead in System Pool (poolReason: 'no_overtime_rep')
- *     so callers alert Admin via Telegram.
+ * - Per-Advisor Shift & Active Time Sets Logic (IST):
+ *   - Advisors with shiftSchedule.shiftEnabled === false (default) are ALWAYS eligible (24/7) in round-robin.
+ *   - Advisors with shiftSchedule.shiftEnabled === true are eligible ONLY during their enabled Time Sets.
+ *   - If ZERO advisors are eligible right now (all eligible reps have shiftEnabled=true and none match),
+ *     places lead in System Pool (poolReason: 'no_overtime_rep') so callers alert Admin via Telegram.
  * - Capacity Rule: Prioritizes lowest active open lead backlog (ties broken by highest resolved count).
  */
 export async function allocateLead(formId, options = {}) {
@@ -99,60 +98,48 @@ export async function allocateLead(formId, options = {}) {
     }
 
     // 4. Per-Advisor Shift & Active Time Sets Filtering (IST)
-    // - Master toggle (CrmSettings.shiftRoutingEnabled, default FALSE): when OFF, everyone runs 24/7.
-    // - When Master toggle is ON:
-    //   * Advisors with shiftSchedule.shiftEnabled === false (default) are ALWAYS eligible (24/7) alongside active shift advisors.
-    //   * Advisors with shiftSchedule.shiftEnabled === true are eligible ONLY during their enabled Time Sets.
-    //   * Only if ZERO advisors are eligible right now (all eligible reps have shiftEnabled=true and none match) -> System Pool + Telegram alert.
-    const crmSettings = await getOrCreateCrmSettings()
-    const shiftRoutingEnabled = Boolean(crmSettings?.shiftRoutingEnabled)
-
-    let shiftTierCandidates = candidates
+    // - Advisors with shiftSchedule.shiftEnabled === false (default) are ALWAYS eligible (24/7) alongside active shift advisors.
+    // - Advisors with shiftSchedule.shiftEnabled === true are eligible ONLY during their enabled Time Sets.
+    // - Only if ZERO advisors are eligible right now -> System Pool + Admin Telegram alert.
+    const now = new Date()
+    const nowClock = getIstClock(now)
+    const eligibleNow = []
     const matchedTimeSetByRepId = new Map()
 
-    if (shiftRoutingEnabled) {
-      const now = new Date()
-      const nowClock = getIstClock(now)
-      const eligibleNow = []
-
-      for (const c of candidates) {
-        const isAdvisorShiftEnabled = Boolean(c.shiftSchedule?.shiftEnabled)
-        if (!isAdvisorShiftEnabled) {
-          // Shift logic disabled for this advisor -> always eligible 24/7 alongside active shift advisors
-          eligibleNow.push(c)
-          matchedTimeSetByRepId.set(String(c._id), 'Anytime')
-          continue
-        }
-
-        const matchedTs = findActiveTimeSetForUser(now, c.shiftSchedule)
-        if (matchedTs) {
-          eligibleNow.push(c)
-          matchedTimeSetByRepId.set(String(c._id), matchedTs.label || 'Timeset 1')
-        }
+    for (const c of candidates) {
+      const isAdvisorShiftEnabled = Boolean(c.shiftSchedule?.shiftEnabled)
+      if (!isAdvisorShiftEnabled) {
+        eligibleNow.push(c)
+        matchedTimeSetByRepId.set(String(c._id), 'Anytime')
+        continue
       }
 
-      if (eligibleNow.length > 0) {
-        shiftTierCandidates = eligibleNow
-      } else {
-        console.log(
-          `[Allocation Engine] Shift Routing is ON and no counselor is available (no 24/7 advisor and no active Time Set) at ${nowClock.formatted}. Routing to System Pool & flagging Admin Telegram alert.`
-        )
-        return {
-          assignmentStatus: 'UNASSIGNED',
-          assignedTo: null,
-          groupId: null,
-          shiftType: 'Pool',
-          poolReason: 'no_overtime_rep',
-        }
+      const matchedTs = findActiveTimeSetForUser(now, c.shiftSchedule)
+      if (matchedTs) {
+        eligibleNow.push(c)
+        matchedTimeSetByRepId.set(String(c._id), matchedTs.label || 'Timeset 1')
       }
     }
+
+    if (eligibleNow.length === 0) {
+      console.log(
+        `[Allocation Engine] No counselor is available (no 24/7 advisor and no active Time Set) at ${nowClock.formatted}. Routing to System Pool & flagging Admin Telegram alert.`
+      )
+      return {
+        assignmentStatus: 'UNASSIGNED',
+        assignedTo: null,
+        groupId: null,
+        shiftType: 'Pool',
+        poolReason: 'no_overtime_rep',
+      }
+    }
+
+    const shiftTierCandidates = eligibleNow
 
     // 5. Single eligible counselor -> direct assignment
     if (shiftTierCandidates.length === 1) {
       const single = shiftTierCandidates[0]
-      const singleShiftType = shiftRoutingEnabled
-        ? (matchedTimeSetByRepId.get(String(single._id)) || 'Timeset 1')
-        : 'Anytime'
+      const singleShiftType = matchedTimeSetByRepId.get(String(single._id)) || 'Anytime'
       console.log(`⚖️ [Allocation Engine] Direct Assignment (${singleShiftType}): Routed to "${single.name}"`)
       return {
         assignmentStatus: 'ASSIGNED',
@@ -211,9 +198,7 @@ export async function allocateLead(formId, options = {}) {
     })
 
     const chosen = counselorStats[0].counselor
-    const chosenShiftType = shiftRoutingEnabled
-      ? (matchedTimeSetByRepId.get(String(chosen._id)) || 'Timeset 1')
-      : 'Anytime'
+    const chosenShiftType = matchedTimeSetByRepId.get(String(chosen._id)) || 'Anytime'
     console.log(
       `⚖️ [Allocation Engine] Capacity Round-Robin (${chosenShiftType}, ${shiftTierCandidates.length} counselors): Selected "${chosen.name}" (Active Backlog: ${counselorStats[0].activeCount})`
     )

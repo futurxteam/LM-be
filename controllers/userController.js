@@ -1050,13 +1050,11 @@ export const pauseOrResumeUser = async (req, res) => {
 export const getTeamShifts = async (req, res) => {
   try {
     const isAdmin = req.user?.role === 'admin'
-    const crmSettings = await getOrCreateCrmSettings()
-    const shiftRoutingEnabled = Boolean(crmSettings?.shiftRoutingEnabled)
 
     const filter = { role: { $in: ['sales', 'manager'] }, active: { $ne: false } }
     if (!isAdmin) {
       if (!req.user?.groupId) {
-        return res.status(200).json({ success: true, shiftRoutingEnabled, users: [] })
+        return res.status(200).json({ success: true, shiftRoutingEnabled: false, activeShiftAdvisorsCount: 0, users: [] })
       }
       filter.groupId = req.user.groupId
     }
@@ -1087,7 +1085,13 @@ export const getTeamShifts = async (req, res) => {
         },
       }
     })
-    res.status(200).json({ success: true, shiftRoutingEnabled, users: formatted })
+    const activeShiftAdvisorsCount = formatted.filter(u => u.shiftSchedule.shiftEnabled).length
+    res.status(200).json({
+      success: true,
+      shiftRoutingEnabled: activeShiftAdvisorsCount > 0,
+      activeShiftAdvisorsCount,
+      users: formatted,
+    })
   } catch (error) {
     res.status(500).json({ success: false, message: error.message })
   }
@@ -1206,21 +1210,9 @@ export const updateUserShiftSchedule = async (req, res) => {
     user.markModified('shiftSchedule')
     await user.save()
 
-    // If an advisor's individual shift is turned ON while master switch is OFF, auto-enable master switch
-    let effectiveShiftRoutingEnabled = null
-    if (nextShiftEnabled) {
-      const settings = await getOrCreateCrmSettings()
-      if (!settings.shiftRoutingEnabled) {
-        settings.shiftRoutingEnabled = true
-        await settings.save()
-      }
-      effectiveShiftRoutingEnabled = Boolean(settings.shiftRoutingEnabled)
-    }
-
     res.status(200).json({
       success: true,
-      message: `Active Time Sets saved for ${user.name}.`,
-      ...(effectiveShiftRoutingEnabled !== null ? { shiftRoutingEnabled: effectiveShiftRoutingEnabled } : {}),
+      message: `Shift settings saved for ${user.name}.`,
       user: {
         id: user._id.toString(),
         name: user.name,

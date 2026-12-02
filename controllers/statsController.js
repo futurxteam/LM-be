@@ -2081,8 +2081,6 @@ export const getOvertimeReport = async (req, res) => {
   try {
     const scope = await resolveManagerReportScope(req.user)
     const { period = 'till_date', fromDate = '', toDate = '' } = req.query
-    const crmSettings = await getOrCreateCrmSettings()
-    const shiftRoutingEnabled = Boolean(crmSettings?.shiftRoutingEnabled)
 
     const repFilter = { role: { $in: ['sales', 'manager'] }, active: { $ne: false } }
     if (!scope.isAdmin && scope.allowedRepIds) {
@@ -2091,6 +2089,7 @@ export const getOvertimeReport = async (req, res) => {
     const reps = await User.find(repFilter)
       .select('name email role title groupId receiveLeads shiftSchedule')
       .lean()
+    const shiftRoutingEnabled = reps.some(r => Boolean(r.shiftSchedule?.shiftEnabled))
     const repMap = new Map(reps.map(r => [r._id.toString(), r]))
 
     const { start, end } = resolveReportDateWindow(period, fromDate, toDate)
