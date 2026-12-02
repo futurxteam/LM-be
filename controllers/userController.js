@@ -1,7 +1,8 @@
 import mongoose from 'mongoose'
 import User from '../models/User.js'
 import Lead from '../models/Lead.js'
-import { BUSINESS_STATUSES } from '../models/CrmSettings.js'
+import { BUSINESS_STATUSES, getOrCreateCrmSettings } from '../models/CrmSettings.js'
+import { normalizeUserTimeSets } from '../utils/leadUtils.js'
 import { sendTestTelegramAlert, generateUserTelegramConnectLink, processTelegramLinkUpdates } from '../services/telegramService.js'
 
 const DEFAULT_USER_TELEGRAM_PREFS = {
@@ -1049,10 +1050,13 @@ export const pauseOrResumeUser = async (req, res) => {
 export const getTeamShifts = async (req, res) => {
   try {
     const isAdmin = req.user?.role === 'admin'
+    const crmSettings = await getOrCreateCrmSettings()
+    const shiftRoutingEnabled = Boolean(crmSettings?.shiftRoutingEnabled)
+
     const filter = { role: { $in: ['sales', 'manager'] }, active: { $ne: false } }
     if (!isAdmin) {
       if (!req.user?.groupId) {
-        return res.status(200).json({ success: true, users: [] })
+        return res.status(200).json({ success: true, shiftRoutingEnabled, users: [] })
       }
       filter.groupId = req.user.groupId
     }
@@ -1061,34 +1065,61 @@ export const getTeamShifts = async (req, res) => {
       .sort({ name: 1 })
       .lean()
 
-    const formatted = reps.map(u => ({
-      id: u._id.toString(),
-      _id: u._id.toString(),
-      name: u.name,
-      email: u.email,
-      role: u.role,
-      title: u.title || 'Admissions Counselor',
-      avatar: u.avatar || generateAvatar(u.name),
-      groupId: u.groupId || null,
-      isGroupManager: Boolean(u.isGroupManager),
-      receiveLeads: u.receiveLeads !== false,
-      isPaused: Boolean(u.isPaused),
-      shiftSchedule: {
-        normalStart: u.shiftSchedule?.normalStart || '09:00',
-        normalEnd: u.shiftSchedule?.normalEnd || '17:00',
-        overtimeEnabled: Boolean(u.shiftSchedule?.overtimeEnabled),
-        overtimeStart: u.shiftSchedule?.overtimeStart || '17:00',
-        overtimeEnd: u.shiftSchedule?.overtimeEnd || '20:00',
-      },
-    }))
-    res.status(200).json({ success: true, users: formatted })
+    const formatted = reps.map(u => {
+      const timeSets = normalizeUserTimeSets(u.shiftSchedule)
+      return {
+        id: u._id.toString(),
+        _id: u._id.toString(),
+        name: u.name,
+        email: u.email,
+        role: u.role,
+        title: u.title || 'Admissions Counselor',
+        avatar: u.avatar || generateAvatar(u.name),
+        groupId: u.groupId || null,
+        isGroupManager: Boolean(u.isGroupManager),
+        receiveLeads: u.receiveLeads !== false,
+        isPaused: Boolean(u.isPaused),
+        shiftSchedule: {
+          shiftEnabled: Boolean(u.shiftSchedule?.shiftEnabled),
+          timeSets,
+          normalStart: u.shiftSchedule?.normalStart || timeSets[0]?.start || '09:00',
+          normalEnd: u.shiftSchedule?.normalEnd || timeSets[0]?.end || '17:00',
+        },
+      }
+    })
+    res.status(200).json({ success: true, shiftRoutingEnabled, users: formatted })
   } catch (error) {
     res.status(500).json({ success: false, message: error.message })
   }
 }
 
 // -------------------------------------------------------------
-// PATCH /api/users/:id/shift - Update per-rep shift & overtime schedule (Admin or Group Manager)
+// PATCH /api/users/shift-routing - Toggle Master Shift-Based Routing ON/OFF (Admin or Group Manager)
+// -------------------------------------------------------------
+export const updateShiftRoutingToggle = async (req, res) => {
+  try {
+    const { shiftRoutingEnabled } = req.body || {}
+    if (shiftRoutingEnabled === undefined) {
+      return res.status(400).json({ success: false, message: 'shiftRoutingEnabled boolean is required.' })
+    }
+    const settings = await getOrCreateCrmSettings()
+    settings.shiftRoutingEnabled = Boolean(shiftRoutingEnabled)
+    await settings.save()
+
+    res.status(200).json({
+      success: true,
+      shiftRoutingEnabled: settings.shiftRoutingEnabled,
+      message: settings.shiftRoutingEnabled
+        ? 'Shift-Based Lead Routing enabled. Round-robin will route only to advisors in active Time Sets.'
+        : 'Shift-Based Lead Routing disabled. Round-robin will assign leads 24/7 to all active advisors.',
+    })
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message })
+  }
+}
+
+// -------------------------------------------------------------
+// PATCH /api/users/:id/shift - Update per-rep customizable Active Time Sets (Admin or Group Manager)
 // -------------------------------------------------------------
 export const updateUserShiftSchedule = async (req, res) => {
   try {
@@ -1110,34 +1141,95 @@ export const updateUserShiftSchedule = async (req, res) => {
       }
     }
 
-    const { normalStart, normalEnd, overtimeEnabled, overtimeStart, overtimeEnd } = req.body || {}
     const timeRe = /^([01]\d|2[0-3]):[0-5]\d$/
-    const nextNormalStart = normalStart !== undefined ? String(normalStart).trim() : (user.shiftSchedule?.normalStart || '09:00')
-    const nextNormalEnd = normalEnd !== undefined ? String(normalEnd).trim() : (user.shiftSchedule?.normalEnd || '17:00')
-    const nextOtStart = overtimeStart !== undefined ? String(overtimeStart).trim() : (user.shiftSchedule?.overtimeStart || '17:00')
-    const nextOtEnd = overtimeEnd !== undefined ? String(overtimeEnd).trim() : (user.shiftSchedule?.overtimeEnd || '20:00')
+    const { shiftEnabled, timeSets, normalStart, normalEnd, overtimeEnabled, overtimeStart, overtimeEnd } = req.body || {}
+    const nextShiftEnabled =
+      shiftEnabled !== undefined
+        ? Boolean(shiftEnabled)
+        : Boolean(user.shiftSchedule?.shiftEnabled)
 
-    if (!timeRe.test(nextNormalStart) || !timeRe.test(nextNormalEnd) || !timeRe.test(nextOtStart) || !timeRe.test(nextOtEnd)) {
-      return res.status(400).json({ success: false, message: 'Shift times must be in valid HH:mm (24-hour) format.' })
+    let cleanedTimeSets = []
+    if (Array.isArray(timeSets)) {
+      for (let i = 0; i < timeSets.length; i++) {
+        const ts = timeSets[i] || {}
+        const start = String(ts.start || '').trim()
+        const end = String(ts.end || '').trim()
+        const label = String(ts.label || `Timeset ${i + 1}`).trim() || `Timeset ${i + 1}`
+        if (!timeRe.test(start) || !timeRe.test(end)) {
+          return res.status(400).json({
+            success: false,
+            message: `Invalid time format in "${label}". Use HH:mm (24-hour) format.`,
+          })
+        }
+        if (start === end) {
+          return res.status(400).json({
+            success: false,
+            message: `Start and end time cannot be identical in "${label}".`,
+          })
+        }
+        cleanedTimeSets.push({
+          id: String(ts.id || `ts_${i + 1}`),
+          label,
+          start,
+          end,
+          enabled: ts.enabled !== false,
+        })
+      }
+    } else {
+      // Legacy payload compatibility
+      const nextNormalStart = normalStart !== undefined ? String(normalStart).trim() : (user.shiftSchedule?.normalStart || '09:00')
+      const nextNormalEnd = normalEnd !== undefined ? String(normalEnd).trim() : (user.shiftSchedule?.normalEnd || '17:00')
+      if (!timeRe.test(nextNormalStart) || !timeRe.test(nextNormalEnd)) {
+        return res.status(400).json({ success: false, message: 'Shift times must be in valid HH:mm (24-hour) format.' })
+      }
+      cleanedTimeSets = [{ id: 'ts_1', label: 'Timeset 1', start: nextNormalStart, end: nextNormalEnd, enabled: true }]
+      if (overtimeEnabled) {
+        const nextOtStart = String(overtimeStart || '17:00').trim()
+        const nextOtEnd = String(overtimeEnd || '20:00').trim()
+        if (timeRe.test(nextOtStart) && timeRe.test(nextOtEnd)) {
+          cleanedTimeSets.push({ id: 'ts_2', label: 'Timeset 2', start: nextOtStart, end: nextOtEnd, enabled: true })
+        }
+      }
     }
 
+    const firstEnabled = cleanedTimeSets.find(t => t.enabled !== false) || cleanedTimeSets[0]
     user.shiftSchedule = {
-      normalStart: nextNormalStart,
-      normalEnd: nextNormalEnd,
-      overtimeEnabled: overtimeEnabled !== undefined ? Boolean(overtimeEnabled) : Boolean(user.shiftSchedule?.overtimeEnabled),
-      overtimeStart: nextOtStart,
-      overtimeEnd: nextOtEnd,
+      shiftEnabled: nextShiftEnabled,
+      timeSetsConfigured: true,
+      timeSets: cleanedTimeSets,
+      normalStart: firstEnabled?.start || '09:00',
+      normalEnd: firstEnabled?.end || '17:00',
+      overtimeEnabled: false,
+      overtimeStart: '17:00',
+      overtimeEnd: '20:00',
     }
     user.markModified('shiftSchedule')
     await user.save()
 
+    // If an advisor's individual shift is turned ON while master switch is OFF, auto-enable master switch
+    let effectiveShiftRoutingEnabled = null
+    if (nextShiftEnabled) {
+      const settings = await getOrCreateCrmSettings()
+      if (!settings.shiftRoutingEnabled) {
+        settings.shiftRoutingEnabled = true
+        await settings.save()
+      }
+      effectiveShiftRoutingEnabled = Boolean(settings.shiftRoutingEnabled)
+    }
+
     res.status(200).json({
       success: true,
-      message: `Shift schedule updated for ${user.name}.`,
+      message: `Active Time Sets saved for ${user.name}.`,
+      ...(effectiveShiftRoutingEnabled !== null ? { shiftRoutingEnabled: effectiveShiftRoutingEnabled } : {}),
       user: {
         id: user._id.toString(),
         name: user.name,
-        shiftSchedule: user.shiftSchedule,
+        shiftSchedule: {
+          shiftEnabled: nextShiftEnabled,
+          timeSets: cleanedTimeSets,
+          normalStart: user.shiftSchedule.normalStart,
+          normalEnd: user.shiftSchedule.normalEnd,
+        },
       },
     })
   } catch (error) {

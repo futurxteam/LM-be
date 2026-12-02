@@ -146,7 +146,6 @@ const leadSchema = new mongoose.Schema(
     publicFormName: { type: String, default: '' },
     assignmentShiftType: {
       type: String,
-      enum: ['Normal', 'Overtime', 'Other', 'Pool', 'Manual', ''],
       default: '',
       index: true,
     },

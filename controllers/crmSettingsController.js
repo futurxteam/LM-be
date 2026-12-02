@@ -130,6 +130,7 @@ export const updateCrmSettings = async (req, res) => {
       requireBusinessFields,
       allowAdminBusinessFieldException,
       allowSalesFinancialEdit,
+      shiftRoutingEnabled,
       outcomeCategories,
       lostReasons,
       leadSources,
@@ -166,6 +167,9 @@ export const updateCrmSettings = async (req, res) => {
     }
     if (allowSalesFinancialEdit !== undefined) {
       settings.allowSalesFinancialEdit = Boolean(allowSalesFinancialEdit)
+    }
+    if (shiftRoutingEnabled !== undefined) {
+      settings.shiftRoutingEnabled = Boolean(shiftRoutingEnabled)
     }
 
     if (Array.isArray(outcomeCategories) && outcomeCategories.length > 0) {

@@ -3,7 +3,7 @@ import Lead from '../models/Lead.js'
 import User from '../models/User.js'
 import CounselorGroup from '../models/CounselorGroup.js'
 import { wasCounselorPausedAt } from '../utils/counselorUtils.js'
-import { resolveLeadSource, classifyShiftForUser } from '../utils/leadUtils.js'
+import { resolveLeadSource, classifyShiftForUser, normalizeUserTimeSets } from '../utils/leadUtils.js'
 import {
   getOrCreateCrmSettings,
   LEAD_STATUSES,
@@ -2074,13 +2074,15 @@ export const getDemographicsReport = async (req, res) => {
 }
 
 // -------------------------------------------------------------
-// GET /api/stats/overtime-report - Per-Sales-Rep Normal vs Overtime vs Other Hours Report
-// Dynamically detects Normal, Overtime, and Other Hours using each rep's configured shiftSchedule
+// GET /api/stats/overtime-report - Per-Sales-Rep Active Time Sets Report
+// Dynamically classifies leads using each counselor's configured Active Time Sets (IST)
 // -------------------------------------------------------------
 export const getOvertimeReport = async (req, res) => {
   try {
     const scope = await resolveManagerReportScope(req.user)
     const { period = 'till_date', fromDate = '', toDate = '' } = req.query
+    const crmSettings = await getOrCreateCrmSettings()
+    const shiftRoutingEnabled = Boolean(crmSettings?.shiftRoutingEnabled)
 
     const repFilter = { role: { $in: ['sales', 'manager'] }, active: { $ne: false } }
     if (!scope.isAdmin && scope.allowedRepIds) {
@@ -2120,42 +2122,37 @@ export const getOvertimeReport = async (req, res) => {
     const repStatsMap = new Map()
     for (const r of reps) {
       const idStr = r._id.toString()
+      const timeSets = normalizeUserTimeSets(r.shiftSchedule)
       repStatsMap.set(idStr, {
         repId: idStr,
         name: r.name,
         title: r.title || 'Admissions Counselor',
-        shiftSchedule: {
-          normalStart: r.shiftSchedule?.normalStart || '09:00',
-          normalEnd: r.shiftSchedule?.normalEnd || '17:00',
-          overtimeEnabled: Boolean(r.shiftSchedule?.overtimeEnabled),
-          overtimeStart: r.shiftSchedule?.overtimeStart || '17:00',
-          overtimeEnd: r.shiftSchedule?.overtimeEnd || '20:00',
-        },
+        receiveLeads: r.receiveLeads !== false,
+        shiftEnabled: Boolean(r.shiftSchedule?.shiftEnabled),
+        timeSets,
         totalLeads: 0,
-        normalLeads: 0,
-        normalContacted: 0,
-        overtimeLeads: 0,
-        overtimeContacted: 0,
-        overtimeConverted: 0,
-        otherHoursLeads: 0,
-        otherHoursContacted: 0,
+        inTimeSetLeads: 0,
+        inTimeSetContacted: 0,
+        inTimeSetConverted: 0,
+        outsideLeads: 0,
+        outsideContacted: 0,
+        byTimeSet: {},
         leads: [],
       })
     }
 
     const summary = {
       totalAssigned: 0,
-      normalCount: 0,
-      normalContacted: 0,
-      overtimeCount: 0,
-      overtimeContacted: 0,
-      overtimeConverted: 0,
-      otherHoursCount: 0,
-      otherHoursContacted: 0,
+      inTimeSetCount: 0,
+      inTimeSetContacted: 0,
+      inTimeSetConverted: 0,
+      outsideCount: 0,
+      outsideContacted: 0,
       poolAfterHoursCount: poolAfterHoursLeads.length,
     }
 
-    const overtimeLeadLog = []
+    const timeSetTotalsMap = new Map()
+    const leadLog = []
 
     for (const l of assignedLeads) {
       const repIdStr = l.assignedTo?.repId ? String(l.assignedTo.repId) : ''
@@ -2164,11 +2161,11 @@ export const getOvertimeReport = async (req, res) => {
       if (!repStatsMap.has(repIdStr)) continue
 
       const assignedAt = l.assignedTo?.assignedAt || l.createdTime || l.createdAt || new Date()
-      // Use explicit shiftType if recorded as Overtime, otherwise dynamically classify via rep's configured schedule
-      const detectedShift =
-        l.assignmentShiftType === 'Overtime'
-          ? 'Overtime'
-          : classifyShiftForUser(assignedAt, repObj?.shiftSchedule)
+      const isRepShiftEnabled = Boolean(repObj?.shiftSchedule?.shiftEnabled)
+      const detectedShift = !isRepShiftEnabled
+        ? 'Anytime (Shift Off)'
+        : classifyShiftForUser(assignedAt, repObj?.shiftSchedule)
+      const isInTimeSet = detectedShift !== 'Outside Time Sets'
 
       const isContacted = l.status === 'Contacted'
       const isConverted = ['CONVERTED BUSINESS', 'ONBOARDED BUSINESS'].includes(l.leadStatus)
@@ -2177,30 +2174,32 @@ export const getOvertimeReport = async (req, res) => {
       stat.totalLeads++
       summary.totalAssigned++
 
-      if (detectedShift === 'Normal') {
-        stat.normalLeads++
-        summary.normalCount++
+      if (isInTimeSet) {
+        stat.inTimeSetLeads++
+        summary.inTimeSetCount++
         if (isContacted) {
-          stat.normalContacted++
-          summary.normalContacted++
-        }
-      } else if (detectedShift === 'Overtime') {
-        stat.overtimeLeads++
-        summary.overtimeCount++
-        if (isContacted) {
-          stat.overtimeContacted++
-          summary.overtimeContacted++
+          stat.inTimeSetContacted++
+          summary.inTimeSetContacted++
         }
         if (isConverted) {
-          stat.overtimeConverted++
-          summary.overtimeConverted++
+          stat.inTimeSetConverted++
+          summary.inTimeSetConverted++
         }
+        stat.byTimeSet[detectedShift] = (stat.byTimeSet[detectedShift] || 0) + 1
+
+        if (!timeSetTotalsMap.has(detectedShift)) {
+          timeSetTotalsMap.set(detectedShift, { label: detectedShift, count: 0, contacted: 0, converted: 0 })
+        }
+        const tsBucket = timeSetTotalsMap.get(detectedShift)
+        tsBucket.count++
+        if (isContacted) tsBucket.contacted++
+        if (isConverted) tsBucket.converted++
       } else {
-        stat.otherHoursLeads++
-        summary.otherHoursCount++
+        stat.outsideLeads++
+        summary.outsideCount++
         if (isContacted) {
-          stat.otherHoursContacted++
-          summary.otherHoursContacted++
+          stat.outsideContacted++
+          summary.outsideContacted++
         }
       }
 
@@ -2214,36 +2213,44 @@ export const getOvertimeReport = async (req, res) => {
         assignedRepName: repObj?.name || l.assignedTo?.repName || 'Counselor',
         assignedAt,
         shiftBucket: detectedShift,
+        isInTimeSet,
         isContacted,
         isConverted,
       }
       stat.leads.push(row)
-      if (detectedShift === 'Overtime' || detectedShift === 'Other') {
-        overtimeLeadLog.push(row)
-      }
+      leadLog.push(row)
     }
 
     const bySalesRep = Array.from(repStatsMap.values())
       .map(s => ({
         ...s,
-        normalContactRate: s.normalLeads > 0 ? Math.round((s.normalContacted / s.normalLeads) * 100) : 0,
-        overtimeContactRate: s.overtimeLeads > 0 ? Math.round((s.overtimeContacted / s.overtimeLeads) * 100) : 0,
-        otherHoursContactRate: s.otherHoursLeads > 0 ? Math.round((s.otherHoursContacted / s.otherHoursLeads) * 100) : 0,
+        inTimeSetContactRate: s.inTimeSetLeads > 0 ? Math.round((s.inTimeSetContacted / s.inTimeSetLeads) * 100) : 0,
+        outsideContactRate: s.outsideLeads > 0 ? Math.round((s.outsideContacted / s.outsideLeads) * 100) : 0,
         leads: s.leads.slice(0, 100),
       }))
-      .sort((a, b) => b.overtimeLeads - a.overtimeLeads || b.totalLeads - a.totalLeads)
+      .sort((a, b) => b.totalLeads - a.totalLeads)
+
+    const timeSetBreakdown = Array.from(timeSetTotalsMap.values()).sort((a, b) =>
+      a.label.localeCompare(b.label, undefined, { numeric: true })
+    )
 
     res.status(200).json({
       success: true,
-      meta: { period, timezone: 'IST (UTC+5:30)', isAdmin: scope.isAdmin, isManager: scope.isManager },
+      meta: {
+        period,
+        timezone: 'IST (UTC+5:30)',
+        shiftRoutingEnabled,
+        isAdmin: scope.isAdmin,
+        isManager: scope.isManager,
+      },
       summary: {
         ...summary,
-        normalContactRate: summary.normalCount > 0 ? Math.round((summary.normalContacted / summary.normalCount) * 100) : 0,
-        overtimeContactRate: summary.overtimeCount > 0 ? Math.round((summary.overtimeContacted / summary.overtimeCount) * 100) : 0,
-        otherHoursContactRate: summary.otherHoursCount > 0 ? Math.round((summary.otherHoursContacted / summary.otherHoursCount) * 100) : 0,
+        inTimeSetContactRate: summary.inTimeSetCount > 0 ? Math.round((summary.inTimeSetContacted / summary.inTimeSetCount) * 100) : 0,
+        outsideContactRate: summary.outsideCount > 0 ? Math.round((summary.outsideContacted / summary.outsideCount) * 100) : 0,
       },
+      timeSetBreakdown,
       bySalesRep,
-      overtimeLeadLog: overtimeLeadLog.slice(0, 200),
+      leadLog: leadLog.slice(0, 200),
       poolAfterHoursLeads: poolAfterHoursLeads.slice(0, 100).map(l => ({ ...l, id: l._id.toString() })),
     })
   } catch (error) {

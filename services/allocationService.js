@@ -2,18 +2,19 @@ import MetaIntegration from '../models/MetaIntegration.js'
 import User from '../models/User.js'
 import Lead from '../models/Lead.js'
 import CounselorGroup from '../models/CounselorGroup.js'
+import { getOrCreateCrmSettings } from '../models/CrmSettings.js'
 import { isCounselorPaused } from '../utils/counselorUtils.js'
-import { getIstClock, parseTimeToMinutes, isWithinTimeWindow } from '../utils/leadUtils.js'
+import { getIstClock, findActiveTimeSetForUser } from '../utils/leadUtils.js'
 
 /**
  * Capacity-Aware & Shift-Aware Round-Robin Lead Allocation Engine
  * - Supports both Meta Form routing (formId) and Direct/Public/Bulk routing ({ bypassMetaFormGate: true }).
- * - Time-based Shift Priority (IST):
- *   1. Counselors currently inside their configured Normal Shift Hours.
- *   2. If outside Normal Hours, counselors with Overtime enabled AND currently inside their Overtime Hours.
- *   3. If no Overtime counselor is available, places lead in System Pool (poolReason: 'no_overtime_rep')
- *      so callers can alert Admin via Telegram.
- * - Capacity Rule: Within the eligible time-tier, prioritizes lowest active open lead backlog.
+ * - Master Shift Routing Toggle (CrmSettings.shiftRoutingEnabled, default FALSE):
+ *   - When OFF (default): Routes 24/7 to all active, non-paused eligible counselors via capacity round-robin.
+ *   - When ON: Routes ONLY to eligible counselors who have an enabled Time Set covering the current IST time.
+ *     If zero counselors have an active Time Set right now, places lead in System Pool (poolReason: 'no_overtime_rep')
+ *     so callers alert Admin via Telegram.
+ * - Capacity Rule: Prioritizes lowest active open lead backlog (ties broken by highest resolved count).
  */
 export async function allocateLead(formId, options = {}) {
   try {
@@ -97,54 +98,62 @@ export async function allocateLead(formId, options = {}) {
       }
     }
 
-    // 4. Time-Based Shift & Overtime Filtering (IST)
-    const nowClock = getIstClock(new Date())
-    const normalCandidates = []
-    const overtimeCandidates = []
+    // 4. Per-Advisor Shift & Active Time Sets Filtering (IST)
+    // - Master toggle (CrmSettings.shiftRoutingEnabled, default FALSE): when OFF, everyone runs 24/7.
+    // - When Master toggle is ON:
+    //   * Advisors with shiftSchedule.shiftEnabled === false (default) are ALWAYS eligible (24/7) alongside active shift advisors.
+    //   * Advisors with shiftSchedule.shiftEnabled === true are eligible ONLY during their enabled Time Sets.
+    //   * Only if ZERO advisors are eligible right now (all eligible reps have shiftEnabled=true and none match) -> System Pool + Telegram alert.
+    const crmSettings = await getOrCreateCrmSettings()
+    const shiftRoutingEnabled = Boolean(crmSettings?.shiftRoutingEnabled)
 
-    for (const c of candidates) {
-      const sched = c.shiftSchedule || {}
-      const nStart = parseTimeToMinutes(sched.normalStart, 9 * 60)
-      const nEnd = parseTimeToMinutes(sched.normalEnd, 17 * 60)
-      if (isWithinTimeWindow(nowClock.minutesOfDay, nStart, nEnd)) {
-        normalCandidates.push(c)
-        continue
+    let shiftTierCandidates = candidates
+    const matchedTimeSetByRepId = new Map()
+
+    if (shiftRoutingEnabled) {
+      const now = new Date()
+      const nowClock = getIstClock(now)
+      const eligibleNow = []
+
+      for (const c of candidates) {
+        const isAdvisorShiftEnabled = Boolean(c.shiftSchedule?.shiftEnabled)
+        if (!isAdvisorShiftEnabled) {
+          // Shift logic disabled for this advisor -> always eligible 24/7 alongside active shift advisors
+          eligibleNow.push(c)
+          matchedTimeSetByRepId.set(String(c._id), 'Anytime')
+          continue
+        }
+
+        const matchedTs = findActiveTimeSetForUser(now, c.shiftSchedule)
+        if (matchedTs) {
+          eligibleNow.push(c)
+          matchedTimeSetByRepId.set(String(c._id), matchedTs.label || 'Timeset 1')
+        }
       }
-      if (sched.overtimeEnabled) {
-        const otStart = parseTimeToMinutes(sched.overtimeStart, 17 * 60)
-        const otEnd = parseTimeToMinutes(sched.overtimeEnd, 20 * 60)
-        if (isWithinTimeWindow(nowClock.minutesOfDay, otStart, otEnd)) {
-          overtimeCandidates.push(c)
+
+      if (eligibleNow.length > 0) {
+        shiftTierCandidates = eligibleNow
+      } else {
+        console.log(
+          `[Allocation Engine] Shift Routing is ON and no counselor is available (no 24/7 advisor and no active Time Set) at ${nowClock.formatted}. Routing to System Pool & flagging Admin Telegram alert.`
+        )
+        return {
+          assignmentStatus: 'UNASSIGNED',
+          assignedTo: null,
+          groupId: null,
+          shiftType: 'Pool',
+          poolReason: 'no_overtime_rep',
         }
       }
     }
 
-    let shiftTierCandidates = []
-    let shiftType = 'Normal'
-
-    if (normalCandidates.length > 0) {
-      shiftTierCandidates = normalCandidates
-      shiftType = 'Normal'
-    } else if (overtimeCandidates.length > 0) {
-      shiftTierCandidates = overtimeCandidates
-      shiftType = 'Overtime'
-    } else {
-      console.log(
-        `🌙 [Allocation Engine] Current time (${nowClock.formatted}) is outside normal hours and no counselor has Overtime enabled. Routing to System Pool & flagging Admin Telegram alert.`
-      )
-      return {
-        assignmentStatus: 'UNASSIGNED',
-        assignedTo: null,
-        groupId: null,
-        shiftType: 'Pool',
-        poolReason: 'no_overtime_rep',
-      }
-    }
-
-    // 5. Single eligible counselor in active shift tier -> direct assignment
+    // 5. Single eligible counselor -> direct assignment
     if (shiftTierCandidates.length === 1) {
       const single = shiftTierCandidates[0]
-      console.log(`⚖️ [Allocation Engine] Direct Assignment (${shiftType}): Routed to "${single.name}"`)
+      const singleShiftType = shiftRoutingEnabled
+        ? (matchedTimeSetByRepId.get(String(single._id)) || 'Timeset 1')
+        : 'Anytime'
+      console.log(`⚖️ [Allocation Engine] Direct Assignment (${singleShiftType}): Routed to "${single.name}"`)
       return {
         assignmentStatus: 'ASSIGNED',
         assignedTo: {
@@ -154,7 +163,7 @@ export async function allocateLead(formId, options = {}) {
           assignedAt: new Date(),
         },
         groupId: single.groupId || assignedGroupId || null,
-        shiftType,
+        shiftType: singleShiftType,
       }
     }
 
@@ -202,8 +211,11 @@ export async function allocateLead(formId, options = {}) {
     })
 
     const chosen = counselorStats[0].counselor
+    const chosenShiftType = shiftRoutingEnabled
+      ? (matchedTimeSetByRepId.get(String(chosen._id)) || 'Timeset 1')
+      : 'Anytime'
     console.log(
-      `⚖️ [Allocation Engine] Capacity Round-Robin (${shiftType}, ${shiftTierCandidates.length} counselors): Selected "${chosen.name}" (Active Backlog: ${counselorStats[0].activeCount})`
+      `⚖️ [Allocation Engine] Capacity Round-Robin (${chosenShiftType}, ${shiftTierCandidates.length} counselors): Selected "${chosen.name}" (Active Backlog: ${counselorStats[0].activeCount})`
     )
 
     if (form && config) {
@@ -220,7 +232,7 @@ export async function allocateLead(formId, options = {}) {
         assignedAt: new Date(),
       },
       groupId: chosen.groupId || assignedGroupId || null,
-      shiftType,
+      shiftType: chosenShiftType,
     }
   } catch (err) {
     console.error('Error in lead allocation engine:', err)

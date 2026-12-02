@@ -110,7 +110,7 @@ export const DEFAULT_TELEGRAM_TEMPLATES = {
   businessMilestone:
     'Business Milestone: {{status}}\nLead: {{leadName}} ({{phone}})\nCourse: {{course}}\nAgreed Fee: ₹{{agreedAmount}} | Paid: ₹{{paidAmount}}\nCounselor: {{assignedTo}}',
   overtimePoolAlert:
-    '⚠️ After-Hours Lead Routed to System Pool\nNo sales advisor has Overtime enabled for the current window.\nLead: {{leadName}} ({{phone}})\nCourse: {{course}}\nSource: {{source}}\nArrived At (IST): {{arrivedAt}}',
+    'After-Hours Lead Routed to System Pool\nNo sales advisor has an active Shift Time Set for the current IST window.\nLead: {{leadName}} ({{phone}})\nCourse: {{course}}\nSource: {{source}}\nArrived At (IST): {{arrivedAt}}',
 }
 
 const LEGACY_LOST_REASONS_SIGNATURE = 'Fee / Budget Issue'
@@ -139,6 +139,7 @@ const crmSettingsSchema = new mongoose.Schema(
     requireBusinessFields: { type: Boolean, default: true },
     allowAdminBusinessFieldException: { type: Boolean, default: true },
     allowSalesFinancialEdit: { type: Boolean, default: true },
+    shiftRoutingEnabled: { type: Boolean, default: false },
     outcomeCategories: { type: [outcomeCategorySchema], default: () => DEFAULT_OUTCOME_CATEGORIES },
     lostReasons: { type: [String], default: () => DEFAULT_LOST_REASONS },
     leadSources: { type: [String], default: () => DEFAULT_LEAD_SOURCES },

@@ -113,21 +113,77 @@ export function isWithinTimeWindow(minutesOfDay, startMin, endMin) {
 }
 
 /**
- * Classify a timestamp against a counselor's shiftSchedule.
- * Returns 'Normal', 'Overtime', or 'Other'.
+ * Normalize a counselor's shiftSchedule into an array of customizable Active Time Sets.
+ * Backward-compatible with legacy normalStart/normalEnd/overtimeStart/overtimeEnd fields.
+ */
+export function normalizeUserTimeSets(shiftSchedule = {}) {
+  const rawList = shiftSchedule?.timeSets
+  if (shiftSchedule?.timeSetsConfigured && Array.isArray(rawList)) {
+    return rawList.map((ts, idx) => ({
+      id: String(ts?.id || `ts_${idx + 1}`),
+      label: String(ts?.label || `Timeset ${idx + 1}`).trim() || `Timeset ${idx + 1}`,
+      start: String(ts?.start || '09:00').trim(),
+      end: String(ts?.end || '17:00').trim(),
+      enabled: ts?.enabled !== false,
+    }))
+  }
+  if (Array.isArray(rawList) && rawList.length > 0) {
+    return rawList.map((ts, idx) => ({
+      id: String(ts?.id || `ts_${idx + 1}`),
+      label: String(ts?.label || `Timeset ${idx + 1}`).trim() || `Timeset ${idx + 1}`,
+      start: String(ts?.start || '09:00').trim(),
+      end: String(ts?.end || '17:00').trim(),
+      enabled: ts?.enabled !== false,
+    }))
+  }
+
+  // Legacy fallback migration
+  const fallback = [
+    {
+      id: 'ts_1',
+      label: 'Timeset 1',
+      start: String(shiftSchedule?.normalStart || '09:00').trim(),
+      end: String(shiftSchedule?.normalEnd || '17:00').trim(),
+      enabled: true,
+    },
+  ]
+  if (shiftSchedule?.overtimeEnabled) {
+    fallback.push({
+      id: 'ts_2',
+      label: 'Timeset 2',
+      start: String(shiftSchedule?.overtimeStart || '17:00').trim(),
+      end: String(shiftSchedule?.overtimeEnd || '20:00').trim(),
+      enabled: true,
+    })
+  }
+  return fallback
+}
+
+/**
+ * Find the first enabled Time Set covering the given Date (in IST).
+ * Returns the matched Time Set object or null if outside all enabled Time Sets.
+ */
+export function findActiveTimeSetForUser(date, shiftSchedule = {}) {
+  const { minutesOfDay } = getIstClock(date)
+  const timeSets = normalizeUserTimeSets(shiftSchedule)
+  for (const ts of timeSets) {
+    if (ts.enabled === false) continue
+    const startMin = parseTimeToMinutes(ts.start, -1)
+    const endMin = parseTimeToMinutes(ts.end, -1)
+    if (startMin < 0 || endMin < 0) continue
+    if (isWithinTimeWindow(minutesOfDay, startMin, endMin)) {
+      return ts
+    }
+  }
+  return null
+}
+
+/**
+ * Classify a timestamp against a counselor's shiftSchedule Time Sets.
+ * Returns the matched Time Set label (e.g. 'Timeset 1', 'Timeset 2') or 'Outside Time Sets'.
  */
 export function classifyShiftForUser(date, shiftSchedule = {}) {
-  const { minutesOfDay } = getIstClock(date)
-  const normalStart = parseTimeToMinutes(shiftSchedule?.normalStart, 9 * 60)
-  const normalEnd = parseTimeToMinutes(shiftSchedule?.normalEnd, 17 * 60)
-  if (isWithinTimeWindow(minutesOfDay, normalStart, normalEnd)) {
-    return 'Normal'
-  }
-  const otStart = parseTimeToMinutes(shiftSchedule?.overtimeStart, 17 * 60)
-  const otEnd = parseTimeToMinutes(shiftSchedule?.overtimeEnd, 20 * 60)
-  if (isWithinTimeWindow(minutesOfDay, otStart, otEnd)) {
-    return 'Overtime'
-  }
-  return 'Other'
+  const matched = findActiveTimeSetForUser(date, shiftSchedule)
+  return matched ? matched.label : 'Outside Time Sets'
 }
 

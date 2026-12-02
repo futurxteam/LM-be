@@ -11,6 +11,7 @@ import {
   getUserHistory,
   deleteUser,
   getTeamShifts,
+  updateShiftRoutingToggle,
   updateUserShiftSchedule,
 } from '../controllers/userController.js'
 
@@ -20,6 +21,7 @@ const router = express.Router()
 
 // Shift schedule endpoints accessible by Admin and Group Managers
 router.get('/team-shifts', requireAdminOrManager, getTeamShifts)
+router.patch('/shift-routing', requireAdminOrManager, updateShiftRoutingToggle)
 router.patch('/:id/shift', requireAdminOrManager, updateUserShiftSchedule)
 
 router.use(requireAdmin)

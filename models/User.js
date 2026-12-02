@@ -33,6 +33,18 @@ const userSchema = new mongoose.Schema(
     isGroupManager: { type: Boolean, default: false },
     receiveLeads: { type: Boolean, default: true },
     shiftSchedule: {
+      shiftEnabled: { type: Boolean, default: false },
+      timeSetsConfigured: { type: Boolean, default: false },
+      timeSets: [
+        {
+          id: { type: String, default: '' },
+          label: { type: String, default: 'Timeset 1' },
+          start: { type: String, default: '09:00' },
+          end: { type: String, default: '17:00' },
+          enabled: { type: Boolean, default: true },
+          _id: false,
+        },
+      ],
       normalStart: { type: String, default: '09:00' },
       normalEnd: { type: String, default: '17:00' },
       overtimeEnabled: { type: Boolean, default: false },
