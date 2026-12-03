@@ -42,22 +42,22 @@ export async function findDuplicateLeadByPhone(phone, excludeLeadId = null) {
 
 /**
  * Resolve the effective display Lead Source for a lead, respecting:
- * 1. Explicit lead.leadSource (ignoring legacy 'Manual'/'Manual Entry' values)
- * 2. Admin campaign-to-source mappings
+ * 1. Admin campaign-to-source mappings (highest priority — overrides platform/previous source for both existing & new leads)
+ * 2. Explicit lead.leadSource (ignoring legacy 'Manual'/'Manual Entry' values)
  * 3. Platform inference (Instagram / Facebook / College / Workshop / Referral / Other)
  */
 export function resolveLeadSource(lead, campaignSourceMappings = []) {
-  const explicit = String(lead?.leadSource || '').trim()
-  if (explicit && !/^manual(\s+entry)?$/i.test(explicit)) {
-    return explicit
-  }
-
   const campaignName = String(lead?.campaignName || '').trim().toLowerCase()
   if (campaignName && Array.isArray(campaignSourceMappings) && campaignSourceMappings.length > 0) {
     const match = campaignSourceMappings.find(
       (m) => m?.campaignName && String(m.campaignName).trim().toLowerCase() === campaignName
     )
     if (match?.source) return match.source
+  }
+
+  const explicit = String(lead?.leadSource || '').trim()
+  if (explicit && !/^manual(\s+entry)?$/i.test(explicit)) {
+    return explicit
   }
 
   const platform = String(lead?.platform || '').trim().toLowerCase()
