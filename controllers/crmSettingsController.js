@@ -209,6 +209,7 @@ export const updateCrmSettings = async (req, res) => {
         .map(m => ({
           campaignName: String(m.campaignName).trim(),
           source: String(m.source).trim(),
+          enabled: m.enabled !== false,
         }))
     }
 

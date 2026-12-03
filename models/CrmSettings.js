@@ -147,6 +147,7 @@ const crmSettingsSchema = new mongoose.Schema(
       {
         campaignName: { type: String, required: true, trim: true },
         source: { type: String, required: true, trim: true },
+        enabled: { type: Boolean, default: true },
         _id: false,
       },
     ],

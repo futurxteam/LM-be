@@ -41,22 +41,35 @@ export async function findDuplicateLeadByPhone(phone, excludeLeadId = null) {
 }
 
 /**
- * Resolve the effective display Lead Source for a lead, respecting:
- * 1. Admin campaign-to-source mappings (highest priority — overrides platform/previous source for both existing & new leads)
- * 2. Explicit lead.leadSource (ignoring legacy 'Manual'/'Manual Entry' values)
- * 3. Platform inference (Instagram / Facebook / College / Workshop / Referral / Other)
+ * Resolve the effective display Lead Source dynamically for a lead:
+ * 1. Enabled Admin campaign-to-source mapping (highest priority — dynamically moves leads to mapped source)
+ * 2. If a mapping exists for this campaign but is DISABLED, ignore any previously stamped mapped leadSource
+ *    and revert dynamically to the lead's original platform (Instagram / Facebook / etc.)
+ * 3. Explicit lead.leadSource (for manually added / public form / Excel leads)
+ * 4. Platform inference (Instagram / Facebook / College / Workshop / Referral / Other)
  */
 export function resolveLeadSource(lead, campaignSourceMappings = []) {
   const campaignName = String(lead?.campaignName || '').trim().toLowerCase()
+  let disabledMappingSource = ''
+
   if (campaignName && Array.isArray(campaignSourceMappings) && campaignSourceMappings.length > 0) {
     const match = campaignSourceMappings.find(
       (m) => m?.campaignName && String(m.campaignName).trim().toLowerCase() === campaignName
     )
-    if (match?.source) return match.source
+    if (match?.source) {
+      if (match.enabled !== false) {
+        return match.source
+      }
+      disabledMappingSource = String(match.source).trim().toLowerCase()
+    }
   }
 
   const explicit = String(lead?.leadSource || '').trim()
-  if (explicit && !/^manual(\s+entry)?$/i.test(explicit)) {
+  if (
+    explicit &&
+    !/^manual(\s+entry)?$/i.test(explicit) &&
+    (!disabledMappingSource || explicit.toLowerCase() !== disabledMappingSource)
+  ) {
     return explicit
   }
 
