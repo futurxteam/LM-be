@@ -41,38 +41,9 @@ export async function findDuplicateLeadByPhone(phone, excludeLeadId = null) {
 }
 
 /**
- * Resolve the effective display Lead Source dynamically for a lead:
- * 1. Enabled Admin campaign-to-source mapping (highest priority — dynamically moves leads to mapped source)
- * 2. If a mapping exists for this campaign but is DISABLED, ignore any previously stamped mapped leadSource
- *    and revert dynamically to the lead's original platform (Instagram / Facebook / etc.)
- * 3. Explicit lead.leadSource (for manually added / public form / Excel leads)
- * 4. Platform inference (Instagram / Facebook / College / Workshop / Referral / Other)
+ * Infer a lead's base/platform source (Instagram, Facebook, College, Workshop, Referral, Other).
  */
-export function resolveLeadSource(lead, campaignSourceMappings = []) {
-  const campaignName = String(lead?.campaignName || '').trim().toLowerCase()
-  let disabledMappingSource = ''
-
-  if (campaignName && Array.isArray(campaignSourceMappings) && campaignSourceMappings.length > 0) {
-    const match = campaignSourceMappings.find(
-      (m) => m?.campaignName && String(m.campaignName).trim().toLowerCase() === campaignName
-    )
-    if (match?.source) {
-      if (match.enabled !== false) {
-        return match.source
-      }
-      disabledMappingSource = String(match.source).trim().toLowerCase()
-    }
-  }
-
-  const explicit = String(lead?.leadSource || '').trim()
-  if (
-    explicit &&
-    !/^manual(\s+entry)?$/i.test(explicit) &&
-    (!disabledMappingSource || explicit.toLowerCase() !== disabledMappingSource)
-  ) {
-    return explicit
-  }
-
+function inferPlatformSource(lead) {
   const platform = String(lead?.platform || '').trim().toLowerCase()
   if (platform.includes('insta') || platform === 'ig') return 'Instagram'
   if (platform.includes('face') || platform === 'fb' || platform.includes('meta')) return 'Facebook'
@@ -82,6 +53,60 @@ export function resolveLeadSource(lead, campaignSourceMappings = []) {
   if (lead?.referral?.isReferred) return 'Referral'
   if (lead?.collegeName) return 'College'
   return 'Other'
+}
+
+/**
+ * Resolve ALL effective Lead Sources dynamically for a lead (returns array of 1 or 2 sources).
+ * Supports 3 per-campaign attribution modes configured by Admin:
+ * - 'linked_only': Appears ONLY under the linked source (e.g. ['College'])
+ * - 'both': Appears under BOTH the linked source AND its original platform (e.g. ['College', 'Instagram'])
+ * - 'platform_only' (or enabled === false): Appears ONLY under its original platform (e.g. ['Instagram'])
+ */
+export function resolveLeadSources(lead, campaignSourceMappings = []) {
+  const campaignName = String(lead?.campaignName || '').trim().toLowerCase()
+  const basePlatform = inferPlatformSource(lead)
+
+  if (campaignName && Array.isArray(campaignSourceMappings) && campaignSourceMappings.length > 0) {
+    const match = campaignSourceMappings.find(
+      (m) => m?.campaignName && String(m.campaignName).trim().toLowerCase() === campaignName
+    )
+    if (match?.source) {
+      const mode = match.mode || (match.enabled === false ? 'platform_only' : 'linked_only')
+      if (mode === 'both') {
+        const list = [match.source]
+        if (basePlatform && basePlatform.toLowerCase() !== String(match.source).trim().toLowerCase()) {
+          list.push(basePlatform)
+        }
+        return list
+      }
+      if (mode === 'linked_only') {
+        return [match.source]
+      }
+      // mode === 'platform_only': ignore any previously stamped mapped source and return original platform
+      const explicit = String(lead?.leadSource || '').trim()
+      if (
+        explicit &&
+        !/^manual(\s+entry)?$/i.test(explicit) &&
+        explicit.toLowerCase() !== String(match.source).trim().toLowerCase()
+      ) {
+        return [explicit]
+      }
+      return [basePlatform]
+    }
+  }
+
+  const explicit = String(lead?.leadSource || '').trim()
+  if (explicit && !/^manual(\s+entry)?$/i.test(explicit)) {
+    return [explicit]
+  }
+  return [basePlatform]
+}
+
+/**
+ * Resolve primary single display Lead Source for a lead.
+ */
+export function resolveLeadSource(lead, campaignSourceMappings = []) {
+  return resolveLeadSources(lead, campaignSourceMappings)[0] || 'Other'
 }
 
 /**

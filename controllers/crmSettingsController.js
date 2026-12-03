@@ -204,13 +204,22 @@ export const updateCrmSettings = async (req, res) => {
     }
 
     if (Array.isArray(campaignSourceMappings)) {
+      const validModes = new Set(['linked_only', 'both', 'platform_only'])
       settings.campaignSourceMappings = campaignSourceMappings
         .filter(m => m && String(m.campaignName || '').trim() && String(m.source || '').trim())
-        .map(m => ({
-          campaignName: String(m.campaignName).trim(),
-          source: String(m.source).trim(),
-          enabled: m.enabled !== false,
-        }))
+        .map(m => {
+          const resolvedMode = validModes.has(m.mode)
+            ? m.mode
+            : m.enabled === false
+              ? 'platform_only'
+              : 'linked_only'
+          return {
+            campaignName: String(m.campaignName).trim(),
+            source: String(m.source).trim(),
+            mode: resolvedMode,
+            enabled: resolvedMode !== 'platform_only',
+          }
+        })
     }
 
     if (telegramSettings && typeof telegramSettings === 'object') {

@@ -147,6 +147,11 @@ const crmSettingsSchema = new mongoose.Schema(
       {
         campaignName: { type: String, required: true, trim: true },
         source: { type: String, required: true, trim: true },
+        mode: {
+          type: String,
+          enum: ['linked_only', 'both', 'platform_only'],
+          default: 'linked_only',
+        },
         enabled: { type: Boolean, default: true },
         _id: false,
       },

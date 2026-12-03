@@ -3,7 +3,7 @@ import Lead from '../models/Lead.js'
 import User from '../models/User.js'
 import CounselorGroup from '../models/CounselorGroup.js'
 import { wasCounselorPausedAt } from '../utils/counselorUtils.js'
-import { resolveLeadSource, classifyShiftForUser, normalizeUserTimeSets } from '../utils/leadUtils.js'
+import { resolveLeadSource, resolveLeadSources, classifyShiftForUser, normalizeUserTimeSets } from '../utils/leadUtils.js'
 import {
   getOrCreateCrmSettings,
   LEAD_STATUSES,
@@ -2052,8 +2052,9 @@ export const getDemographicsReport = async (req, res) => {
 
     const discoveredSources = new Set(configuredSources)
     const enriched = rawLeads.map(l => {
-      const resolvedSource = resolveLeadSource(l, mappings)
-      discoveredSources.add(resolvedSource)
+      const resolvedSources = resolveLeadSources(l, mappings)
+      const resolvedSource = resolvedSources[0] || 'Other'
+      resolvedSources.forEach(s => discoveredSources.add(s))
       const loc =
         (l.district && l.district !== 'Other' ? l.district : '') ||
         l.otherState ||
@@ -2071,6 +2072,7 @@ export const getDemographicsReport = async (req, res) => {
         qualification: l.qualification || 'Other',
         courseProgram: l.courseProgram || '',
         resolvedSource,
+        resolvedSources,
         sourceDescription: l.sourceDescription || '',
         campaignName: l.campaignName || 'General Campaign',
         formTag: l.formTag || '',
@@ -2083,11 +2085,13 @@ export const getDemographicsReport = async (req, res) => {
       }
     })
 
-    // Filter by Source & optional New Leads only
+    // Filter by Source & optional New Leads only (matches if ANY of the lead's resolvedSources matches)
     let filtered = enriched
     if (source && source !== 'All') {
       const srcLower = String(source).trim().toLowerCase()
-      filtered = filtered.filter(l => l.resolvedSource.toLowerCase() === srcLower)
+      filtered = filtered.filter(l =>
+        (l.resolvedSources || [l.resolvedSource]).some(s => s.toLowerCase() === srcLower)
+      )
     }
     if (onlyNewLeads === 'true') {
       filtered = filtered.filter(l => l.isNewLead)
@@ -2102,15 +2106,19 @@ export const getDemographicsReport = async (req, res) => {
     const groupCount = (items, keyFn) => {
       const map = new Map()
       for (const item of items) {
-        const key = keyFn(item) || 'Not Specified'
-        if (!map.has(key)) {
-          map.set(key, { name: key, total: 0, newLeads: 0, contacted: 0, converted: 0 })
+        const rawKeys = keyFn(item)
+        const keys = Array.isArray(rawKeys) ? rawKeys : [rawKeys || 'Not Specified']
+        for (const k of keys) {
+          const key = k || 'Not Specified'
+          if (!map.has(key)) {
+            map.set(key, { name: key, total: 0, newLeads: 0, contacted: 0, converted: 0 })
+          }
+          const entry = map.get(key)
+          entry.total++
+          if (item.isNewLead) entry.newLeads++
+          if (item.isContacted) entry.contacted++
+          if (item.isConverted) entry.converted++
         }
-        const entry = map.get(key)
-        entry.total++
-        if (item.isNewLead) entry.newLeads++
-        if (item.isContacted) entry.contacted++
-        if (item.isConverted) entry.converted++
       }
       return Array.from(map.values())
         .map(e => ({
@@ -2121,7 +2129,7 @@ export const getDemographicsReport = async (req, res) => {
         .sort((a, b) => b.total - a.total)
     }
 
-    const sourceBreakdown = groupCount(enriched, l => l.resolvedSource)
+    const sourceBreakdown = groupCount(enriched, l => l.resolvedSources || [l.resolvedSource])
     const campaignBreakdown = groupCount(filtered, l => l.campaignName).map(c => {
       const sample = filtered.find(l => l.campaignName === c.name)
       return { ...c, source: sample?.resolvedSource || 'Other' }
@@ -2219,7 +2227,8 @@ export const getDemographicsLeads = async (req, res) => {
     }
 
     let items = rawLeads.map(l => {
-      const resolvedSource = resolveLeadSource(l, mappings)
+      const resolvedSources = resolveLeadSources(l, mappings)
+      const resolvedSource = resolvedSources[0] || 'Other'
       const loc =
         (l.district && l.district !== 'Other' ? l.district : '') ||
         l.otherState ||
@@ -2239,6 +2248,7 @@ export const getDemographicsLeads = async (req, res) => {
         courseProgram: l.courseProgram || '',
         courseVariant: l.courseVariant || '',
         resolvedSource,
+        resolvedSources,
         sourceDescription: l.sourceDescription || '',
         campaignName: l.campaignName || 'General Campaign',
         formTag: l.formTag || '',
@@ -2253,13 +2263,17 @@ export const getDemographicsLeads = async (req, res) => {
     // Apply top-level source filter unless drilling directly into a specific source
     if (dimension !== 'source' && source && source !== 'All') {
       const srcLower = String(source).trim().toLowerCase()
-      items = items.filter(l => l.resolvedSource.toLowerCase() === srcLower)
+      items = items.filter(l =>
+        (l.resolvedSources || [l.resolvedSource]).some(s => s.toLowerCase() === srcLower)
+      )
     }
 
     // Apply clicked demographic dimension filter
     const valLower = String(value || '').trim().toLowerCase()
     if (dimension === 'source' && valLower) {
-      items = items.filter(l => l.resolvedSource.toLowerCase() === valLower)
+      items = items.filter(l =>
+        (l.resolvedSources || [l.resolvedSource]).some(s => s.toLowerCase() === valLower)
+      )
     } else if (dimension === 'location' && valLower) {
       items = items.filter(l => l.location.toLowerCase() === valLower)
     } else if (dimension === 'campaign' && valLower) {
