@@ -39,6 +39,8 @@ const allowedOrigins = new Set([
   'https://sales.futureaceacademy.com',
   'http://sales.futureaceacademy.com',
   'https://www.sales.futureaceacademy.com',
+  'https://admissions.futureaceacademy.com',
+  'http://admissions.futureaceacademy.com',
   'http://localhost:5173',
 
   ...(process.env.CORS_ORIGINS
