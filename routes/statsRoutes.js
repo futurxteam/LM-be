@@ -6,6 +6,7 @@ import {
   getDiscountReport,
   getResponseSlaReport,
   getDemographicsReport,
+  getDemographicsLeads,
   getOvertimeReport,
   getAdmissionRevenueReport,
 } from '../controllers/statsController.js'
@@ -21,6 +22,7 @@ router.get('/frd-reports', requireAuth, getFrdReports)
 router.get('/discounts', requireAdminOrManager, getDiscountReport)
 router.get('/response-sla', requireAdminOrManager, getResponseSlaReport)
 router.get('/demographics', requireAdminOrManager, getDemographicsReport)
+router.get('/demographics/leads', requireAdminOrManager, getDemographicsLeads)
 router.get('/overtime-report', requireAdminOrManager, getOvertimeReport)
 router.get('/admission-revenue', requireAuth, getAdmissionRevenueReport)
 

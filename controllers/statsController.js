@@ -2158,8 +2158,154 @@ export const getDemographicsReport = async (req, res) => {
       qualificationBreakdown,
       collegeBreakdown,
       ageGroupBreakdown,
-      leads: filtered.slice(0, 200),
-      newLeads: newLeadsList.slice(0, 200),
+    })
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message })
+  }
+}
+
+// -------------------------------------------------------------
+// GET /api/stats/demographics/leads - Backend-paginated (30/page) drilldown leads
+// Called ONLY when user clicks a specific demographic item (Source, Location, Campaign, Qualification, College, Age, or New Leads)
+// -------------------------------------------------------------
+export const getDemographicsLeads = async (req, res) => {
+  try {
+    const scope = await resolveManagerReportScope(req.user)
+    const {
+      period = 'till_date',
+      fromDate = '',
+      toDate = '',
+      source = 'All',
+      dimension = 'all', // 'source' | 'location' | 'campaign' | 'qualification' | 'college' | 'age' | 'new_leads' | 'all'
+      value = '',
+      onlyNewLeads = 'false',
+      search = '',
+      page = 1,
+      limit = 30,
+    } = req.query
+
+    const pageNum = Math.max(1, parseInt(page, 10) || 1)
+    const limitNum = Math.min(100, Math.max(1, parseInt(limit, 10) || 30))
+
+    const settings = await getOrCreateCrmSettings()
+    const mappings = settings?.campaignSourceMappings || []
+
+    const baseQuery = { assignmentStatus: 'ASSIGNED' }
+    if (!scope.isAdmin && scope.allowedRepIds) {
+      baseQuery['assignedTo.repId'] = { $in: scope.allowedRepIds }
+    }
+
+    const { start, end } = resolveReportDateWindow(period, fromDate, toDate)
+    if (start || end) {
+      const timeCond = {}
+      if (start) timeCond.$gte = start
+      if (end) timeCond.$lte = end
+      baseQuery.createdTime = timeCond
+    }
+
+    const rawLeads = await Lead.find(baseQuery)
+      .sort({ createdTime: -1, createdAt: -1 })
+      .select(
+        'fullName phone email age collegeName district state otherState preferredLocation qualification courseProgram courseVariant platform leadSource sourceDescription campaignName formName formTag leadStatus status selectedCategoryLabel subStatus assignedTo createdTime createdAt referral'
+      )
+      .lean()
+
+    const getAgeBucket = age => {
+      if (!age) return 'Not Specified'
+      if (age < 20) return 'Under 20'
+      if (age <= 25) return '20 – 25'
+      if (age <= 30) return '26 – 30'
+      return '31+'
+    }
+
+    let items = rawLeads.map(l => {
+      const resolvedSource = resolveLeadSource(l, mappings)
+      const loc =
+        (l.district && l.district !== 'Other' ? l.district : '') ||
+        l.otherState ||
+        (l.preferredLocation && l.preferredLocation !== 'Not Specified' ? l.preferredLocation : '') ||
+        (l.state && l.state !== 'Other' ? l.state : '') ||
+        'Not Specified'
+      return {
+        id: l._id.toString(),
+        fullName: l.fullName,
+        phone: l.phone || '',
+        email: l.email || '',
+        age: l.age ?? null,
+        ageGroup: getAgeBucket(l.age),
+        collegeName: l.collegeName || '',
+        location: loc,
+        qualification: l.qualification || 'Other',
+        courseProgram: l.courseProgram || '',
+        courseVariant: l.courseVariant || '',
+        resolvedSource,
+        sourceDescription: l.sourceDescription || '',
+        campaignName: l.campaignName || 'General Campaign',
+        formTag: l.formTag || '',
+        leadStatus: l.leadStatus || 'NEW LEAD',
+        statusDetail: l.selectedCategoryLabel || l.subStatus || '',
+        isNewLead: (l.leadStatus || 'NEW LEAD') === 'NEW LEAD',
+        assignedRepName: l.assignedTo?.repName || 'Unassigned',
+        createdTime: l.createdTime || l.createdAt,
+      }
+    })
+
+    // Apply top-level source filter unless drilling directly into a specific source
+    if (dimension !== 'source' && source && source !== 'All') {
+      const srcLower = String(source).trim().toLowerCase()
+      items = items.filter(l => l.resolvedSource.toLowerCase() === srcLower)
+    }
+
+    // Apply clicked demographic dimension filter
+    const valLower = String(value || '').trim().toLowerCase()
+    if (dimension === 'source' && valLower) {
+      items = items.filter(l => l.resolvedSource.toLowerCase() === valLower)
+    } else if (dimension === 'location' && valLower) {
+      items = items.filter(l => l.location.toLowerCase() === valLower)
+    } else if (dimension === 'campaign' && valLower) {
+      items = items.filter(l => l.campaignName.toLowerCase() === valLower)
+    } else if (dimension === 'qualification' && valLower) {
+      items = items.filter(l => l.qualification.toLowerCase() === valLower)
+    } else if (dimension === 'college' && valLower) {
+      items = items.filter(l => l.collegeName.toLowerCase() === valLower)
+    } else if (dimension === 'age' && valLower) {
+      items = items.filter(l => l.ageGroup.toLowerCase() === valLower)
+    } else if (dimension === 'new_leads') {
+      items = items.filter(l => l.isNewLead)
+    }
+
+    if (onlyNewLeads === 'true') {
+      items = items.filter(l => l.isNewLead)
+    }
+
+    const q = String(search || '').trim().toLowerCase()
+    if (q) {
+      items = items.filter(
+        l =>
+          l.fullName.toLowerCase().includes(q) ||
+          l.phone.toLowerCase().includes(q) ||
+          l.email.toLowerCase().includes(q) ||
+          l.collegeName.toLowerCase().includes(q) ||
+          l.location.toLowerCase().includes(q) ||
+          l.assignedRepName.toLowerCase().includes(q) ||
+          l.leadStatus.toLowerCase().includes(q)
+      )
+    }
+
+    const total = items.length
+    const totalPages = Math.max(1, Math.ceil(total / limitNum))
+    const safePage = Math.min(pageNum, totalPages)
+    const paged = items.slice((safePage - 1) * limitNum, safePage * limitNum)
+
+    res.status(200).json({
+      success: true,
+      leads: paged,
+      pagination: {
+        page: safePage,
+        limit: limitNum,
+        total,
+        totalPages,
+      },
     })
   } catch (error) {
     res.status(500).json({ success: false, message: error.message })
