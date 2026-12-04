@@ -235,7 +235,13 @@ export const getPublicFormBySlug = async (req, res) => {
         description: link.description,
         active: link.active !== false,
       },
-      programs: (programs || []).filter(p => p.active !== false).map(p => ({ id: p._id, name: p.name })),
+      programs: (programs || [])
+        .filter(p => p.active !== false)
+        .map(p => ({
+          id: p._id,
+          name: p.name,
+          variants: Array.isArray(p.variants) ? p.variants : [],
+        })),
     })
   } catch (error) {
     res.status(500).json({ success: false, message: error.message })
@@ -267,6 +273,7 @@ export const submitPublicForm = async (req, res) => {
       location,
       qualification,
       courseProgram,
+      courseVariant,
       notes,
     } = req.body || {}
 
@@ -324,7 +331,8 @@ export const submitPublicForm = async (req, res) => {
       state: String(state || '').trim(),
       district: String(district || location || '').trim(),
       preferredLocation: resolvedLocation,
-      courseProgram: String(courseProgram || 'Healthcare Management').trim(),
+      courseProgram: String(courseProgram || '').trim(),
+      courseVariant: String(courseVariant || '').trim(),
       customerCategory: link.formType === 'college' ? 'Ongoing Student' : 'Job Seeker',
       platform: cleanSource,
       leadSource: cleanSource,

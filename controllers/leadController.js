@@ -2585,8 +2585,13 @@ export const createLead = async (req, res) => {
       overtimePoolTriggered = allocation.poolReason === 'no_overtime_rep'
     }
 
-    const cleanProgram = courseProgram || 'Healthcare Management'
-    const cleanVariant = cleanProgram === 'Healthcare Management' ? (courseVariant || '') : ''
+    let cleanProgram = String(courseProgram || '').trim()
+    if (!cleanProgram) {
+      const dbProgs = await ensureDefaultPrograms()
+      const firstActive = (dbProgs || []).find(p => p.active !== false)
+      cleanProgram = firstActive?.name || ''
+    }
+    const cleanVariant = String(courseVariant || '').trim()
 
     const cleanState = String(state || '').trim()
     const cleanOtherState = cleanState === 'Other' ? String(otherState || '').trim() : ''
@@ -2875,15 +2880,11 @@ export const updateLeadProfile = async (req, res) => {
         lead.preferredLocation = 'Not Specified'
       }
     }
-    if (courseProgram) {
-      lead.courseProgram = courseProgram
-      if (courseProgram !== 'Healthcare Management') {
-        lead.courseVariant = ''
-      } else if (courseVariant !== undefined) {
-        lead.courseVariant = courseVariant
-      }
-    } else if (courseVariant !== undefined && lead.courseProgram === 'Healthcare Management') {
-      lead.courseVariant = courseVariant
+    if (courseProgram !== undefined) {
+      lead.courseProgram = String(courseProgram || '').trim()
+    }
+    if (courseVariant !== undefined) {
+      lead.courseVariant = String(courseVariant || '').trim()
     }
     if (customerCategory) lead.customerCategory = customerCategory
 
@@ -3137,6 +3138,8 @@ export const resetLeadDatabase = async (req, res) => {
 // -------------------------------------------------------------
 export const downloadCollegeTemplate = async (req, res) => {
   try {
+    const dbProgs = await ensureDefaultPrograms()
+    const firstActiveProg = (dbProgs || []).find(p => p.active !== false)?.name || 'Course Name'
     const sampleRows = [
       {
         'Full Name': 'Ananya Krishnan',
@@ -3146,9 +3149,9 @@ export const downloadCollegeTemplate = async (req, res) => {
         'College Name': 'St. Teresa College Ernakulam',
         'District / Location': 'Ernakulam',
         State: 'Kerala',
-        'Course Interested': 'Healthcare Management',
+        'Course Interested': firstActiveProg,
         Qualification: 'B.Sc Nursing',
-        Notes: 'Final year student interested in Hospital Admin',
+        Notes: 'Final year student interested in program',
       },
     ]
     const ws = XLSX.utils.json_to_sheet(sampleRows)
