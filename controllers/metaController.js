@@ -523,6 +523,7 @@ export const fetchPageForms = async (req, res) => {
         lastSyncAt: existing?.lastSyncAt,
         assignedGroupId: existing?.assignedGroupId || null,
         assignedCounselorIds: existing?.assignedCounselorIds || [],
+        routeToPool: Boolean(existing?.routeToPool),
         roundRobinIndex: Number(existing?.roundRobinIndex) || 0,
         campaignId: existing?.campaignId || '',
         campaignName: existing?.campaignName || '',
@@ -645,6 +646,8 @@ export const saveSelectedForms = async (req, res) => {
         new Set(rawAssigned.map(String).filter(id => activeSalesIdSet.has(id)))
       )
 
+      const isRouteToPool = Boolean(f.routeToPool)
+
       return {
         formId: fid,
         formName: f.formName || 'Lead Form',
@@ -662,8 +665,9 @@ export const saveSelectedForms = async (req, res) => {
         leadsCount: Number(f.leadsCount) || 0,
         activatedAt: activatedAt || now,
         lastSyncAt: existing?.lastSyncAt,
-        assignedGroupId: f.assignedGroupId || null,
-        assignedCounselorIds: cleanAssignedIds,
+        assignedGroupId: isRouteToPool ? null : (f.assignedGroupId || null),
+        assignedCounselorIds: isRouteToPool ? [] : cleanAssignedIds,
+        routeToPool: isRouteToPool,
         roundRobinIndex: Number(f.roundRobinIndex) || 0,
       }
     })

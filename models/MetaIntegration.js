@@ -24,6 +24,7 @@ const selectedFormSchema = new mongoose.Schema(
     lastSyncAt: { type: Date },
     assignedGroupId: { type: mongoose.Schema.Types.ObjectId, ref: 'CounselorGroup', default: null },
     assignedCounselorIds: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
+    routeToPool: { type: Boolean, default: false },
     roundRobinIndex: { type: Number, default: 0 },
   },
   { _id: false }

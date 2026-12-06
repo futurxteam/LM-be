@@ -39,6 +39,18 @@ export async function allocateLead(formId, options = {}) {
           poolReason: 'form_inactive',
         }
       }
+      if (!bypassMetaFormGate && form?.routeToPool) {
+        console.log(
+          `ℹ️ [Allocation Engine] Form "${form.formName || formId}" has no counselors assigned (routeToPool: true). Lead placed as UNASSIGNED in System Pool.`
+        )
+        return {
+          assignmentStatus: 'UNASSIGNED',
+          assignedTo: null,
+          groupId: null,
+          shiftType: 'Pool',
+          poolReason: 'form_route_to_pool',
+        }
+      }
       if (!assignedGroupId && form?.assignedGroupId) {
         assignedGroupId = form.assignedGroupId
       }
