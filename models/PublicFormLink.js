@@ -8,6 +8,7 @@ const publicFormLinkSchema = new mongoose.Schema(
     leadSource: { type: String, default: 'College', trim: true },
     description: { type: String, default: '', trim: true },
     active: { type: Boolean, default: true, index: true },
+    autoRoundRobin: { type: Boolean, default: false },
     groupId: { type: mongoose.Schema.Types.ObjectId, ref: 'CounselorGroup', default: null },
     createdBy: {
       userId: { type: String, default: '' },

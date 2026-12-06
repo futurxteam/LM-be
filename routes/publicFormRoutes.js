@@ -5,6 +5,7 @@ import {
   updatePublicFormLink,
   deletePublicFormLink,
   getPublicFormLinkLeads,
+  assignPublicFormLeads,
   getPublicFormBySlug,
   submitPublicForm,
 } from '../controllers/publicFormController.js'
@@ -22,6 +23,7 @@ router.post('/', requireAdminOrManager, createPublicFormLink)
 router.patch('/:id', requireAdminOrManager, updatePublicFormLink)
 router.delete('/:id', requireAdminOrManager, deletePublicFormLink)
 router.get('/:id/leads', requireAdminOrManager, getPublicFormLinkLeads)
+router.post('/:id/assign-leads', requireAdminOrManager, assignPublicFormLeads)
 
 export default router
 

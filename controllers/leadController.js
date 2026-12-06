@@ -229,10 +229,13 @@ export async function applyLifecycleUpdate(lead, payload, actor, settings) {
     }
   }
 
-  // Derive heatTier (server-side, Admin-only in responses)
-  const nextHeatTier = matchedCategory
-    ? matchedCategory.heatTier || deriveHeatTierFromStatus(nextStatus)
-    : deriveHeatTierFromStatus(nextStatus)
+  // Derive heatTier (server-side, Admin-only in responses); NON PROSPECT is excluded from COLD
+  const nextHeatTier =
+    nextStatus === 'NON PROSPECT'
+      ? null
+      : matchedCategory
+        ? matchedCategory.heatTier || deriveHeatTierFromStatus(nextStatus)
+        : deriveHeatTierFromStatus(nextStatus)
 
   // Validate mandatory Lost Reason when transitioning to LOST
   const cleanLostReason = String(lostReason ?? droppedReason ?? '').trim()
@@ -871,12 +874,6 @@ export const getLeads = async (req, res) => {
         andConditions.push({ assignmentStatus: 'UNASSIGNED' })
       } else if (status === 'Assigned') {
         andConditions.push({ assignmentStatus: 'ASSIGNED' })
-      } else if (['HOT', 'WARM', 'COLD'].includes(status) && callerRole === 'admin') {
-        // Admin Hot/Warm/Cold filter includes all leads classified under that heat tier
-        // (e.g., COLD includes COLD + NON-CONNECT + NON PROSPECT + LOST; HOT includes HOT + Business milestones)
-        andConditions.push({
-          $or: [{ leadStatus: status }, { heatTier: status }],
-        })
       } else if (status === 'NEW LEAD') {
         andConditions.push({
           $or: [{ leadStatus: 'NEW LEAD' }, { leadStatus: { $exists: false } }, { leadStatus: null }],
@@ -3032,9 +3029,7 @@ export const bulkDeleteLeads = async (req, res) => {
         const andConditions = [{ assignmentStatus: 'ASSIGNED' }]
         const { status, qualification, search } = filters || {}
         if (status && status !== 'All') {
-          if (['HOT', 'WARM', 'COLD'].includes(status)) {
-            andConditions.push({ $or: [{ leadStatus: status }, { heatTier: status }] })
-          } else if (status === 'NEW LEAD') {
+          if (status === 'NEW LEAD') {
             andConditions.push({
               $or: [{ leadStatus: 'NEW LEAD' }, { leadStatus: { $exists: false } }, { leadStatus: null }],
             })

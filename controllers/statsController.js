@@ -8,6 +8,7 @@ import {
   getOrCreateCrmSettings,
   LEAD_STATUSES,
   BUSINESS_STATUSES,
+  FOLLOWUP_EXEMPT_STATUSES,
   DEFAULT_LEAD_SOURCES,
   deriveHeatTierFromStatus,
 } from '../models/CrmSettings.js'
@@ -19,15 +20,31 @@ export const getStats = async (req, res) => {
     const poolCount = await Lead.countDocuments({ assignmentStatus: 'UNASSIGNED' })
     const assignedCount = await Lead.countDocuments(assignedMatch)
     const totalLeads = assignedCount
-    const contactedCount = await Lead.countDocuments({ ...assignedMatch, status: 'Contacted' })
-    const notContactedCount = await Lead.countDocuments({ ...assignedMatch, status: 'Not Contacted' })
-    const enrolledCount = await Lead.countDocuments({
-      ...assignedMatch,
-      $or: [
-        { leadStatus: { $in: ['CONVERTED BUSINESS', 'ONBOARDED BUSINESS'] } },
-        { subStatus: { $regex: /enrolled/i } },
-      ],
-    })
+    const [
+      contactedCount,
+      notContactedCount,
+      nonConnectCount,
+      nonProspectCount,
+      hotCount,
+      warmCount,
+      coldCount,
+      enrolledCount,
+    ] = await Promise.all([
+      Lead.countDocuments({ ...assignedMatch, status: 'Contacted' }),
+      Lead.countDocuments({ ...assignedMatch, status: 'Not Contacted' }),
+      Lead.countDocuments({ ...assignedMatch, leadStatus: 'NON-CONNECT' }),
+      Lead.countDocuments({ ...assignedMatch, leadStatus: 'NON PROSPECT' }),
+      Lead.countDocuments({ ...assignedMatch, leadStatus: 'HOT' }),
+      Lead.countDocuments({ ...assignedMatch, leadStatus: 'WARM' }),
+      Lead.countDocuments({ ...assignedMatch, leadStatus: 'COLD' }),
+      Lead.countDocuments({
+        ...assignedMatch,
+        $or: [
+          { leadStatus: { $in: ['CONVERTED BUSINESS', 'ONBOARDED BUSINESS'] } },
+          { subStatus: { $regex: /enrolled/i } },
+        ],
+      }),
+    ])
 
     const contactRate = assignedCount > 0 ? Math.round((contactedCount / assignedCount) * 100) : 0
     const conversionRate = assignedCount > 0 ? Math.round((enrolledCount / assignedCount) * 100) : 0
@@ -350,6 +367,17 @@ export const getStats = async (req, res) => {
       admissionRevenue: 0,
     }
 
+    const aggregateBusinessCount =
+      (bizSummary.qualifiedCount || 0) +
+      (bizSummary.convertedCount || 0) +
+      (bizSummary.onboardedCount || 0)
+    const leadConversionRate =
+      assignedCount > 0 ? Number(((aggregateBusinessCount / assignedCount) * 100).toFixed(1)) : 0
+    const businessConversionRate =
+      aggregateBusinessCount > 0
+        ? Number((((bizSummary.onboardedCount || 0) / aggregateBusinessCount) * 100).toFixed(1))
+        : 0
+
     res.status(200).json({
       success: true,
       totalLeads,
@@ -357,13 +385,22 @@ export const getStats = async (req, res) => {
       assignedCount,
       contactedCount,
       notContactedCount,
+      nonConnectCount,
+      nonProspectCount,
+      hotCount,
+      warmCount,
+      coldCount,
       enrolledCount,
       contactRate,
       conversionRate,
+      aggregateBusinessCount,
+      leadConversionRate,
+      businessConversionRate,
       qualifiedCount: bizSummary.qualifiedCount,
       convertedCount: bizSummary.convertedCount,
       onboardedCount: bizSummary.onboardedCount,
       businessTurnover: bizSummary.businessTurnover,
+      salesRevenueCount: aggregateBusinessCount,
       salesRevenue: bizSummary.salesRevenue,
       admissionCount: bizSummary.admissionCount || 0,
       admissionTurnover: bizSummary.admissionTurnover || 0,
@@ -513,7 +550,7 @@ export const getAdvancedReports = async (req, res) => {
     // Normalize legacy leads on the fly so every lead has a valid leadStatus & heatTier
     const normalizedLeads = allLeads.map(l => {
       const statusVal = l.leadStatus || 'NEW LEAD'
-      const heat = l.heatTier || deriveHeatTierFromStatus(statusVal)
+      const heat = statusVal === 'NON PROSPECT' ? null : (l.heatTier || deriveHeatTierFromStatus(statusVal))
       return {
         ...l,
         id: l._id.toString(),
@@ -529,8 +566,8 @@ export const getAdvancedReports = async (req, res) => {
     const heatBuckets = {
       HOT: { tier: 'HOT', label: 'Hot Leads (Positive / Business)', count: 0, color: '#ef4444', bg: '#fef2f2', categories: {} },
       WARM: { tier: 'WARM', label: 'Warm Leads (Moderate / Follow-up)', count: 0, color: '#f59e0b', bg: '#fffbeb', categories: {} },
-      COLD: { tier: 'COLD', label: 'Cold Leads (Low / Non-Connect / Non-Prospect / Lost)', count: 0, color: '#3b82f6', bg: '#eff6ff', categories: {} },
-      UNCLASSIFIED: { tier: 'UNCLASSIFIED', label: 'Unclassified (New Leads)', count: 0, color: '#64748b', bg: '#f8fafc', categories: {} },
+      COLD: { tier: 'COLD', label: 'Cold Leads (Low / Non-Connect / Lost)', count: 0, color: '#3b82f6', bg: '#eff6ff', categories: {} },
+      UNCLASSIFIED: { tier: 'UNCLASSIFIED', label: 'Unclassified (New Leads / Non-Prospect)', count: 0, color: '#64748b', bg: '#f8fafc', categories: {} },
     }
 
     // 2. 10-Status Lifecycle Funnel
@@ -1230,6 +1267,8 @@ export const getFrdReports = async (req, res) => {
         title: rep.title || 'Admissions Counselor',
         active: rep.active !== false,
         leadsAllocated: allocated,
+        conversionRatio: roundPct(aggCount, allocated),
+        businessConversionRatio: roundPct(oLeads.length, aggCount),
         aggregateCount: aggCount,
         aggregateTurnover: aggTurnover,
         aggregateSalesRevenue: aggRevenue,
@@ -1256,6 +1295,7 @@ export const getFrdReports = async (req, res) => {
         leadsAllocated: allocated,
         aggregateCount: aggCount,
         aggregateRatio: roundPct(aggCount, allocated),
+        businessConversionRatio: roundPct(oLeads.length, aggCount),
         qualifiedCount: qLeads.length,
         qualifiedRatio: roundPct(qLeads.length, allocated),
         convertedCount: cLeads.length,
@@ -1327,6 +1367,7 @@ export const getFrdReports = async (req, res) => {
         ...kpiTotals,
         pendingBalance: Math.max(0, kpiTotals.aggregateTurnover - kpiTotals.aggregateSalesRevenue),
         aggregateConversionRatio: roundPct(kpiTotals.aggregateBusinessCount, kpiTotals.leadsAllocated),
+        businessConversionRatio: roundPct(kpiTotals.onboardedCount, kpiTotals.aggregateBusinessCount),
       },
       businessReport,
       conversionReport,
@@ -2780,6 +2821,147 @@ export const getAdmissionRevenueReport = async (req, res) => {
         programs: Array.from(programSet).sort(),
         sources: Array.from(sourceSet).sort(),
       },
+    })
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message })
+  }
+}
+
+// -------------------------------------------------------------
+// GET /api/stats/my-action-summary
+// Compact Daily Action Strip KPIs for Sales Advisors (or Team View for Managers)
+// Returns live DB totals independent of table pagination/filters
+// -------------------------------------------------------------
+export const getMyActionSummary = async (req, res) => {
+  try {
+    const scopeParam = String(req.query.scope || 'self').toLowerCase()
+    const callerId = String(req.user?._id || req.user?.id || '')
+    const isManager = req.user?.role === 'manager' || Boolean(req.user?.isGroupManager)
+    const isAdmin = req.user?.role === 'admin'
+
+    let repFilter = null
+    if (scopeParam === 'team' && (isManager || isAdmin)) {
+      const scope = await resolveManagerReportScope(req.user)
+      if (scope.allowedRepIds && scope.allowedRepIds.length > 0) {
+        const objIds = scope.allowedRepIds
+          .filter(id => mongoose.Types.ObjectId.isValid(id))
+          .map(id => new mongoose.Types.ObjectId(id))
+        repFilter = {
+          $or: [
+            { 'assignedTo.repId': { $in: objIds } },
+            { 'assignedTo.repId': { $in: scope.allowedRepIds } },
+          ],
+        }
+      }
+    } else if (callerId) {
+      const orConds = [{ 'assignedTo.repId': callerId }]
+      if (mongoose.Types.ObjectId.isValid(callerId)) {
+        orConds.unshift({ 'assignedTo.repId': new mongoose.Types.ObjectId(callerId) })
+      }
+      repFilter = { $or: orConds }
+    }
+
+    const baseMatch = {
+      assignmentStatus: 'ASSIGNED',
+      leadStatus: { $ne: 'LOST' },
+      ...(repFilter || {}),
+    }
+
+    // IST day bounds for Today's & Overdue follow-ups
+    const now = new Date()
+    const istOffsetMs = 5.5 * 60 * 60 * 1000
+    const istNow = new Date(now.getTime() + istOffsetMs)
+    const istStartOfDay = new Date(
+      Date.UTC(istNow.getUTCFullYear(), istNow.getUTCMonth(), istNow.getUTCDate(), 0, 0, 0, 0) - istOffsetMs
+    )
+    const istEndOfDay = new Date(istStartOfDay.getTime() + 24 * 60 * 60 * 1000 - 1)
+    const monthStart = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0)
+
+    const [
+      totalAssigned,
+      pendingCallsCount,
+      todayFollowupsCount,
+      overdueFollowupsCount,
+      nonConnectCount,
+      monthlyBizAgg,
+    ] = await Promise.all([
+      Lead.countDocuments(baseMatch),
+      Lead.countDocuments({
+        ...baseMatch,
+        status: 'Not Contacted',
+        leadStatus: { $nin: ['LOST', 'NON PROSPECT', 'ONBOARDED BUSINESS'] },
+      }),
+      Lead.countDocuments({
+        ...baseMatch,
+        leadStatus: { $nin: FOLLOWUP_EXEMPT_STATUSES },
+        callbackAt: { $gte: istStartOfDay, $lte: istEndOfDay },
+      }),
+      Lead.countDocuments({
+        ...baseMatch,
+        leadStatus: { $nin: FOLLOWUP_EXEMPT_STATUSES },
+        callbackAt: { $ne: null, $lt: istStartOfDay },
+      }),
+      Lead.countDocuments({
+        ...baseMatch,
+        leadStatus: 'NON-CONNECT',
+      }),
+      Lead.aggregate([
+        {
+          $match: {
+            assignmentStatus: 'ASSIGNED',
+            leadStatus: { $in: BUSINESS_STATUSES },
+            ...(repFilter || {}),
+            $or: [
+              { 'assignedTo.assignedAt': { $gte: monthStart } },
+              { updatedAt: { $gte: monthStart } },
+            ],
+          },
+        },
+        {
+          $group: {
+            _id: null,
+            businessCount: { $sum: 1 },
+            salesRevenue: { $sum: { $ifNull: ['$paidAmount', 0] } },
+            businessTurnover: { $sum: { $ifNull: ['$courseFees', 0] } },
+            admissionCount: {
+              $sum: {
+                $cond: [{ $in: ['$leadStatus', ['CONVERTED BUSINESS', 'ONBOARDED BUSINESS']] }, 1, 0],
+              },
+            },
+            admissionRevenue: {
+              $sum: {
+                $cond: [
+                  { $in: ['$leadStatus', ['CONVERTED BUSINESS', 'ONBOARDED BUSINESS']] },
+                  { $ifNull: ['$paidAmount', 0] },
+                  0,
+                ],
+              },
+            },
+          },
+        },
+      ]),
+    ])
+
+    const biz = monthlyBizAgg[0] || {
+      businessCount: 0,
+      salesRevenue: 0,
+      businessTurnover: 0,
+      admissionCount: 0,
+      admissionRevenue: 0,
+    }
+
+    res.status(200).json({
+      success: true,
+      totalAssigned,
+      pendingCallsCount,
+      todayFollowupsCount,
+      overdueFollowupsCount,
+      nonConnectCount,
+      monthlyBusinessCount: biz.businessCount || 0,
+      monthlySalesRevenue: biz.salesRevenue || 0,
+      monthlyBusinessTurnover: biz.businessTurnover || 0,
+      monthlyAdmissionCount: biz.admissionCount || 0,
+      monthlyAdmissionRevenue: biz.admissionRevenue || 0,
     })
   } catch (error) {
     res.status(500).json({ success: false, message: error.message })

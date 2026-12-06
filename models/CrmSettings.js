@@ -70,11 +70,11 @@ export const DEFAULT_OUTCOME_CATEGORIES = [
   { key: 'busy_call_later', label: 'Line Busy / Call Later', leadStatus: 'NON-CONNECT', heatTier: 'COLD', group: 'Non-Connect', active: true },
   { key: 'whatsapp_only_pending', label: 'WhatsApp Sent – Awaiting Reply', leadStatus: 'NON-CONNECT', heatTier: 'COLD', group: 'Non-Connect', active: true },
 
-  // Non Prospect -> NON PROSPECT (Heat: COLD, End of Cycle)
-  { key: 'not_eligible', label: 'Not Eligible for Program', leadStatus: 'NON PROSPECT', heatTier: 'COLD', group: 'Non Prospect (End of Cycle)', active: true },
-  { key: 'wrong_course_domain', label: 'Looking for Different Domain / Job Only', leadStatus: 'NON PROSPECT', heatTier: 'COLD', group: 'Non Prospect (End of Cycle)', active: true },
-  { key: 'invalid_wrong_number', label: 'Wrong / Invalid Contact Number', leadStatus: 'NON PROSPECT', heatTier: 'COLD', group: 'Non Prospect (End of Cycle)', active: true },
-  { key: 'duplicate_spam', label: 'Duplicate / Spam Inquiry', leadStatus: 'NON PROSPECT', heatTier: 'COLD', group: 'Non Prospect (End of Cycle)', active: true },
+  // Non Prospect -> NON PROSPECT (Excluded from COLD heat tier, End of Cycle)
+  { key: 'not_eligible', label: 'Not Eligible for Program', leadStatus: 'NON PROSPECT', heatTier: null, group: 'Non Prospect (End of Cycle)', active: true },
+  { key: 'wrong_course_domain', label: 'Looking for Different Domain / Job Only', leadStatus: 'NON PROSPECT', heatTier: null, group: 'Non Prospect (End of Cycle)', active: true },
+  { key: 'invalid_wrong_number', label: 'Wrong / Invalid Contact Number', leadStatus: 'NON PROSPECT', heatTier: null, group: 'Non Prospect (End of Cycle)', active: true },
+  { key: 'duplicate_spam', label: 'Duplicate / Spam Inquiry', leadStatus: 'NON PROSPECT', heatTier: null, group: 'Non Prospect (End of Cycle)', active: true },
 
   // Lost -> LOST (Heat: COLD, Recyclable up to maxLostCycles)
   { key: 'lost_declined', label: 'Not Proceeding at This Time (Lost)', leadStatus: 'LOST', heatTier: 'COLD', group: 'Lost (Recyclable)', active: true },
@@ -197,14 +197,26 @@ export async function getOrCreateCrmSettings() {
       outcomeCategories: DEFAULT_OUTCOME_CATEGORIES,
       lostReasons: DEFAULT_LOST_REASONS,
     })
-  } else if (
-    Array.isArray(settings.lostReasons) &&
-    settings.lostReasons.includes(LEGACY_LOST_REASONS_SIGNATURE) &&
-    !settings.lostReasons.includes('Fee / Financial Constraint')
-  ) {
-    // Auto-upgrade legacy default Lost Reasons to the 8 standardized FRD v1.0 values
-    settings.lostReasons = [...DEFAULT_LOST_REASONS]
-    await settings.save()
+  } else {
+    let dirty = false
+    if (
+      Array.isArray(settings.lostReasons) &&
+      settings.lostReasons.includes(LEGACY_LOST_REASONS_SIGNATURE) &&
+      !settings.lostReasons.includes('Fee / Financial Constraint')
+    ) {
+      // Auto-upgrade legacy default Lost Reasons to the 8 standardized FRD v1.0 values
+      settings.lostReasons = [...DEFAULT_LOST_REASONS]
+      dirty = true
+    }
+    if (Array.isArray(settings.outcomeCategories)) {
+      for (const cat of settings.outcomeCategories) {
+        if (cat.leadStatus === 'NON PROSPECT' && cat.heatTier) {
+          cat.heatTier = null
+          dirty = true
+        }
+      }
+    }
+    if (dirty) await settings.save()
   }
   return settings
 }
@@ -220,9 +232,9 @@ export function deriveHeatTierFromStatus(leadStatus) {
       return 'WARM'
     case 'COLD':
     case 'NON-CONNECT':
-    case 'NON PROSPECT':
     case 'LOST':
       return 'COLD'
+    case 'NON PROSPECT':
     default:
       return null
   }

@@ -9,6 +9,7 @@ import {
   getDemographicsLeads,
   getOvertimeReport,
   getAdmissionRevenueReport,
+  getMyActionSummary,
 } from '../controllers/statsController.js'
 import { requireAdminOrManager, requireAuth } from '../middleware/authMiddleware.js'
 
@@ -17,6 +18,7 @@ const router = express.Router()
 router.use(requireAuth)
 
 router.get('/', getStats)
+router.get('/my-action-summary', requireAuth, getMyActionSummary)
 router.get('/advanced', requireAdminOrManager, getAdvancedReports)
 router.get('/frd-reports', requireAuth, getFrdReports)
 router.get('/discounts', requireAdminOrManager, getDiscountReport)
