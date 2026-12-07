@@ -2,6 +2,7 @@ import dotenv from 'dotenv'
 import path from 'path'
 import { fileURLToPath } from 'url'
 import dns from "node:dns";
+
 import express from 'express'
 import cors from 'cors'
 import { connectDB, dbConfig } from './config/db.js'

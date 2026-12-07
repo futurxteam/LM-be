@@ -866,6 +866,38 @@ export const getLeads = async (req, res) => {
             })
           }
         }
+      } else if (callerRole !== 'admin') {
+        const callerId = String(req.user?._id || req.user?.id || '')
+        const isManagerCaller = req.user?.role === 'manager' || Boolean(req.user?.isGroupManager)
+        if (isManagerCaller) {
+          const allGroups = await CounselorGroup.find().lean()
+          const managedGroups = allGroups.filter(
+            g =>
+              (g.managerId && String(g.managerId) === callerId) ||
+              (req.user?.groupId && String(g._id) === String(req.user.groupId))
+          )
+          const repIdStrings = new Set([callerId])
+          for (const g of managedGroups) {
+            if (g.managerId) repIdStrings.add(String(g.managerId))
+            for (const m of g.memberIds || []) repIdStrings.add(String(m))
+          }
+          const strArr = Array.from(repIdStrings).filter(Boolean)
+          const objArr = strArr
+            .filter(id => mongoose.Types.ObjectId.isValid(id))
+            .map(id => new mongoose.Types.ObjectId(id))
+          andConditions.push({
+            $or: [
+              { 'assignedTo.repId': { $in: objArr } },
+              { 'assignedTo.repId': { $in: strArr } },
+            ],
+          })
+        } else if (callerId) {
+          const orSelf = [{ 'assignedTo.repId': callerId }]
+          if (mongoose.Types.ObjectId.isValid(callerId)) {
+            orSelf.unshift({ 'assignedTo.repId': new mongoose.Types.ObjectId(callerId) })
+          }
+          andConditions.push({ $or: orSelf })
+        }
       }
     }
 

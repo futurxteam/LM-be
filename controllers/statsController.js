@@ -2967,3 +2967,255 @@ export const getMyActionSummary = async (req, res) => {
     res.status(500).json({ success: false, message: error.message })
   }
 }
+
+// -------------------------------------------------------------
+// GET /api/stats/role-overview
+// Full 2-Section Dashboard Overview (My Lead Dashboard + My Business Dashboard)
+// for Sales Advisors (own leads) & Group Managers (team leads, plus optional own-leads toggle if manager also receives leads)
+// -------------------------------------------------------------
+export const getRoleDashboardOverview = async (req, res) => {
+  try {
+    const requestedScope = String(req.query.scope || '').toLowerCase()
+    const callerId = String(req.user?._id || req.user?.id || '')
+    const isAdmin = req.user?.role === 'admin'
+    const isManager = !isAdmin && (req.user?.role === 'manager' || Boolean(req.user?.isGroupManager))
+
+    // Load live user record to reliably know whether a manager also receives personal leads
+    const callerDoc = mongoose.Types.ObjectId.isValid(callerId)
+      ? await User.findById(callerId).select('name role isGroupManager receiveLeads groupId').lean()
+      : null
+    const managerReceivesLeads = callerDoc ? callerDoc.receiveLeads !== false : req.user?.receiveLeads !== false
+
+    // Determine effective scope:
+    // - Regular Sales Rep: strictly 'self'
+    // - Manage-Only Manager (receiveLeads === false): strictly 'team'
+    // - Manager + Sales (receiveLeads !== false): 'team' by default, toggleable to 'self'
+    let effectiveScope = 'self'
+    let canToggleScope = false
+    if (isManager) {
+      if (managerReceivesLeads) {
+        canToggleScope = true
+        effectiveScope = requestedScope === 'self' ? 'self' : 'team'
+      } else {
+        canToggleScope = false
+        effectiveScope = 'team'
+      }
+    }
+
+    let repFilter = null
+    let teamRepIds = []
+    let teamName = ''
+
+    if (effectiveScope === 'team' && isManager) {
+      const scope = await resolveManagerReportScope(req.user)
+      teamRepIds = scope.allowedRepIds || [callerId]
+      teamName = (scope.managedGroups || []).map(g => g.name).filter(Boolean).join(', ')
+      const objIds = teamRepIds
+        .filter(id => mongoose.Types.ObjectId.isValid(id))
+        .map(id => new mongoose.Types.ObjectId(id))
+      repFilter = {
+        $or: [
+          { 'assignedTo.repId': { $in: objIds } },
+          { 'assignedTo.repId': { $in: teamRepIds } },
+        ],
+      }
+    } else {
+      const orSelf = [{ 'assignedTo.repId': callerId }]
+      if (mongoose.Types.ObjectId.isValid(callerId)) {
+        orSelf.unshift({ 'assignedTo.repId': new mongoose.Types.ObjectId(callerId) })
+      }
+      repFilter = { $or: orSelf }
+    }
+
+    const assignedMatch = {
+      assignmentStatus: 'ASSIGNED',
+      leadStatus: { $ne: 'LOST' },
+      ...repFilter,
+    }
+
+    const [
+      assignedCount,
+      newLeadsCount,
+      contactedCount,
+      nonConnectCount,
+      nonProspectCount,
+      hotCount,
+      warmCount,
+      coldCount,
+      businessAgg,
+    ] = await Promise.all([
+      Lead.countDocuments(assignedMatch),
+      Lead.countDocuments({
+        ...assignedMatch,
+        $or: [{ leadStatus: 'NEW LEAD' }, { leadStatus: { $exists: false } }, { leadStatus: null }],
+      }),
+      Lead.countDocuments({ ...assignedMatch, status: 'Contacted' }),
+      Lead.countDocuments({ ...assignedMatch, leadStatus: 'NON-CONNECT' }),
+      Lead.countDocuments({ ...assignedMatch, leadStatus: 'NON PROSPECT' }),
+      Lead.countDocuments({ ...assignedMatch, leadStatus: 'HOT' }),
+      Lead.countDocuments({ ...assignedMatch, leadStatus: 'WARM' }),
+      Lead.countDocuments({ ...assignedMatch, leadStatus: 'COLD' }),
+      Lead.aggregate([
+        { $match: { assignmentStatus: 'ASSIGNED', leadStatus: { $in: BUSINESS_STATUSES }, ...repFilter } },
+        {
+          $group: {
+            _id: null,
+            qualifiedCount: { $sum: { $cond: [{ $eq: ['$leadStatus', 'QUALIFIED BUSINESS'] }, 1, 0] } },
+            convertedCount: { $sum: { $cond: [{ $eq: ['$leadStatus', 'CONVERTED BUSINESS'] }, 1, 0] } },
+            onboardedCount: { $sum: { $cond: [{ $eq: ['$leadStatus', 'ONBOARDED BUSINESS'] }, 1, 0] } },
+            businessTurnover: { $sum: { $ifNull: ['$courseFees', 0] } },
+            salesRevenue: { $sum: { $ifNull: ['$paidAmount', 0] } },
+            admissionCount: {
+              $sum: {
+                $cond: [{ $in: ['$leadStatus', ['CONVERTED BUSINESS', 'ONBOARDED BUSINESS']] }, 1, 0],
+              },
+            },
+            admissionTurnover: {
+              $sum: {
+                $cond: [
+                  { $in: ['$leadStatus', ['CONVERTED BUSINESS', 'ONBOARDED BUSINESS']] },
+                  { $ifNull: ['$courseFees', 0] },
+                  0,
+                ],
+              },
+            },
+            admissionRevenue: {
+              $sum: {
+                $cond: [
+                  { $in: ['$leadStatus', ['CONVERTED BUSINESS', 'ONBOARDED BUSINESS']] },
+                  { $ifNull: ['$paidAmount', 0] },
+                  0,
+                ],
+              },
+            },
+          },
+        },
+      ]),
+    ])
+
+    const biz = businessAgg[0] || {
+      qualifiedCount: 0,
+      convertedCount: 0,
+      onboardedCount: 0,
+      businessTurnover: 0,
+      salesRevenue: 0,
+      admissionCount: 0,
+      admissionTurnover: 0,
+      admissionRevenue: 0,
+    }
+
+    const aggregateBusinessCount =
+      (biz.qualifiedCount || 0) + (biz.convertedCount || 0) + (biz.onboardedCount || 0)
+    const contactRate = assignedCount > 0 ? Math.round((contactedCount / assignedCount) * 100) : 0
+    const leadConversionRate =
+      assignedCount > 0 ? Number(((aggregateBusinessCount / assignedCount) * 100).toFixed(1)) : 0
+    const businessConversionRate =
+      aggregateBusinessCount > 0
+        ? Number((((biz.onboardedCount || 0) / aggregateBusinessCount) * 100).toFixed(1))
+        : 0
+
+    // Team Counselors Quick Snapshot (strictly for Manager Team view)
+    let teamRepsReport = []
+    if (effectiveScope === 'team' && isManager && teamRepIds.length > 0) {
+      const objIds = teamRepIds
+        .filter(id => mongoose.Types.ObjectId.isValid(id))
+        .map(id => new mongoose.Types.ObjectId(id))
+      const teamUsers = await User.find({
+        _id: { $in: objIds },
+        active: { $ne: false },
+        receiveLeads: { $ne: false },
+      })
+        .select('_id name title role avatar specialty')
+        .sort({ name: 1 })
+        .lean()
+
+      teamRepsReport = await Promise.all(
+        teamUsers.map(async rep => {
+          const repMatch = {
+            assignmentStatus: 'ASSIGNED',
+            leadStatus: { $ne: 'LOST' },
+            $or: [{ 'assignedTo.repId': rep._id }, { 'assignedTo.repId': rep._id.toString() }],
+          }
+          const [totalAssigned, activeCount, repContacted, admAgg] = await Promise.all([
+            Lead.countDocuments(repMatch),
+            Lead.countDocuments({
+              ...repMatch,
+              isDropped: { $ne: true },
+              isCompleted: { $ne: true },
+              leadStatus: { $nin: ['NON PROSPECT', 'CONVERTED BUSINESS', 'ONBOARDED BUSINESS'] },
+            }),
+            Lead.countDocuments({ ...repMatch, status: 'Contacted' }),
+            Lead.aggregate([
+              {
+                $match: {
+                  assignmentStatus: 'ASSIGNED',
+                  leadStatus: { $in: ['CONVERTED BUSINESS', 'ONBOARDED BUSINESS'] },
+                  $or: [{ 'assignedTo.repId': rep._id }, { 'assignedTo.repId': rep._id.toString() }],
+                },
+              },
+              {
+                $group: {
+                  _id: null,
+                  admissionCount: { $sum: 1 },
+                  admissionTurnover: { $sum: { $ifNull: ['$courseFees', 0] } },
+                  admissionRevenue: { $sum: { $ifNull: ['$paidAmount', 0] } },
+                },
+              },
+            ]),
+          ])
+          const adm = admAgg[0] || { admissionCount: 0, admissionTurnover: 0, admissionRevenue: 0 }
+          return {
+            id: rep._id.toString(),
+            name: rep.name,
+            title: rep.title || 'Admissions Counselor',
+            avatar: rep.avatar || (rep.name || 'C').slice(0, 2).toUpperCase(),
+            specialty: rep.specialty || 'Admissions',
+            totalAssigned,
+            activeCount,
+            contactedCount: repContacted,
+            contactRate: totalAssigned > 0 ? Math.round((repContacted / totalAssigned) * 100) : 0,
+            admissionCount: adm.admissionCount || 0,
+            admissionTurnover: adm.admissionTurnover || 0,
+            admissionRevenue: adm.admissionRevenue || 0,
+          }
+        })
+      )
+    }
+
+    res.status(200).json({
+      success: true,
+      meta: {
+        scope: effectiveScope,
+        isManager,
+        managerReceivesLeads,
+        canToggleScope,
+        teamName,
+        teamMemberCount: teamRepsReport.length,
+      },
+      newLeadsCount,
+      assignedCount,
+      contactedCount,
+      contactRate,
+      nonConnectCount,
+      nonProspectCount,
+      hotCount,
+      warmCount,
+      coldCount,
+      qualifiedCount: biz.qualifiedCount || 0,
+      convertedCount: biz.convertedCount || 0,
+      onboardedCount: biz.onboardedCount || 0,
+      aggregateBusinessCount,
+      businessTurnover: biz.businessTurnover || 0,
+      leadConversionRate,
+      businessConversionRate,
+      salesRevenueCount: aggregateBusinessCount,
+      salesRevenue: biz.salesRevenue || 0,
+      admissionCount: biz.admissionCount || 0,
+      admissionTurnover: biz.admissionTurnover || 0,
+      admissionRevenue: biz.admissionRevenue || 0,
+      teamRepsReport,
+    })
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message })
+  }
+}
