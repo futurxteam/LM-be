@@ -29,6 +29,7 @@ export const getStats = async (req, res) => {
       hotCount,
       warmCount,
       coldCount,
+      lostCount,
       enrolledCount,
     ] = await Promise.all([
       Lead.countDocuments({
@@ -42,6 +43,7 @@ export const getStats = async (req, res) => {
       Lead.countDocuments({ ...assignedMatch, leadStatus: 'HOT' }),
       Lead.countDocuments({ ...assignedMatch, leadStatus: 'WARM' }),
       Lead.countDocuments({ ...assignedMatch, leadStatus: 'COLD' }),
+      Lead.countDocuments({ ...assignedMatch, leadStatus: 'LOST' }),
       Lead.countDocuments({
         ...assignedMatch,
         $or: [
@@ -396,6 +398,7 @@ export const getStats = async (req, res) => {
       hotCount,
       warmCount,
       coldCount,
+      lostCount,
       enrolledCount,
       contactRate,
       conversionRate,
@@ -3048,6 +3051,7 @@ export const getRoleDashboardOverview = async (req, res) => {
       hotCount,
       warmCount,
       coldCount,
+      lostCount,
       businessAgg,
     ] = await Promise.all([
       Lead.countDocuments(assignedMatch),
@@ -3061,6 +3065,7 @@ export const getRoleDashboardOverview = async (req, res) => {
       Lead.countDocuments({ ...assignedMatch, leadStatus: 'HOT' }),
       Lead.countDocuments({ ...assignedMatch, leadStatus: 'WARM' }),
       Lead.countDocuments({ ...assignedMatch, leadStatus: 'COLD' }),
+      Lead.countDocuments({ assignmentStatus: 'ASSIGNED', leadStatus: 'LOST', ...repFilter }),
       Lead.aggregate([
         { $match: { assignmentStatus: 'ASSIGNED', leadStatus: { $in: BUSINESS_STATUSES }, ...repFilter } },
         {
@@ -3207,6 +3212,7 @@ export const getRoleDashboardOverview = async (req, res) => {
       hotCount,
       warmCount,
       coldCount,
+      lostCount,
       qualifiedCount: biz.qualifiedCount || 0,
       convertedCount: biz.convertedCount || 0,
       onboardedCount: biz.onboardedCount || 0,
