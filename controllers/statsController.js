@@ -21,6 +21,7 @@ export const getStats = async (req, res) => {
     const assignedCount = await Lead.countDocuments(assignedMatch)
     const totalLeads = assignedCount
     const [
+      newLeadCount,
       contactedCount,
       notContactedCount,
       nonConnectCount,
@@ -30,6 +31,10 @@ export const getStats = async (req, res) => {
       coldCount,
       enrolledCount,
     ] = await Promise.all([
+      Lead.countDocuments({
+        ...assignedMatch,
+        $or: [{ leadStatus: 'NEW LEAD' }, { leadStatus: { $exists: false } }, { leadStatus: null }],
+      }),
       Lead.countDocuments({ ...assignedMatch, status: 'Contacted' }),
       Lead.countDocuments({ ...assignedMatch, status: 'Not Contacted' }),
       Lead.countDocuments({ ...assignedMatch, leadStatus: 'NON-CONNECT' }),
@@ -382,6 +387,7 @@ export const getStats = async (req, res) => {
       success: true,
       totalLeads,
       poolCount,
+      newLeadCount,
       assignedCount,
       contactedCount,
       notContactedCount,
