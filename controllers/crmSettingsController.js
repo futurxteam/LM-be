@@ -55,6 +55,11 @@ export const getCrmMeta = async (req, res) => {
       lostReasons: settings.lostReasons || [],
       leadSources: cleanSources,
       campaignSourceMappings: settings.campaignSourceMappings || [],
+      incentiveSettings: {
+        thresholdAmount: Number(settings.incentiveSettings?.thresholdAmount ?? 10000),
+        salesCommissionPct: Number(settings.incentiveSettings?.salesCommissionPct ?? 10),
+        managerCommissionPct: Number(settings.incentiveSettings?.managerCommissionPct ?? 5),
+      },
       followupExemptStatuses: FOLLOWUP_EXEMPT_STATUSES,
       inquiryIntentStatuses: INQUIRY_INTENT_STATUSES,
       leadStatuses: LEAD_STATUSES,
@@ -135,6 +140,7 @@ export const updateCrmSettings = async (req, res) => {
       lostReasons,
       leadSources,
       campaignSourceMappings,
+      incentiveSettings,
       telegramSettings,
     } = req.body || {}
 
@@ -187,6 +193,39 @@ export const updateCrmSettings = async (req, res) => {
 
     if (Array.isArray(lostReasons) && lostReasons.length > 0) {
       settings.lostReasons = lostReasons.map(r => String(r || '').trim()).filter(Boolean)
+    }
+
+    if (incentiveSettings && typeof incentiveSettings === 'object') {
+      const currentInc = settings.incentiveSettings || {}
+      const nextThreshold =
+        incentiveSettings.thresholdAmount !== undefined
+          ? Number(incentiveSettings.thresholdAmount)
+          : Number(currentInc.thresholdAmount ?? 10000)
+      const nextSalesPct =
+        incentiveSettings.salesCommissionPct !== undefined
+          ? Number(incentiveSettings.salesCommissionPct)
+          : Number(currentInc.salesCommissionPct ?? 10)
+      const nextManagerPct =
+        incentiveSettings.managerCommissionPct !== undefined
+          ? Number(incentiveSettings.managerCommissionPct)
+          : Number(currentInc.managerCommissionPct ?? 5)
+
+      if (Number.isNaN(nextThreshold) || nextThreshold < 0) {
+        return res.status(400).json({ success: false, message: 'Threshold amount must be 0 or greater.' })
+      }
+      if (Number.isNaN(nextSalesPct) || nextSalesPct < 0 || nextSalesPct > 100) {
+        return res.status(400).json({ success: false, message: 'Sales commission % must be between 0 and 100.' })
+      }
+      if (Number.isNaN(nextManagerPct) || nextManagerPct < 0 || nextManagerPct > 100) {
+        return res.status(400).json({ success: false, message: 'Manager commission % must be between 0 and 100.' })
+      }
+
+      settings.incentiveSettings = {
+        thresholdAmount: nextThreshold,
+        salesCommissionPct: nextSalesPct,
+        managerCommissionPct: nextManagerPct,
+      }
+      settings.markModified('incentiveSettings')
     }
 
     if (Array.isArray(leadSources) && leadSources.length > 0) {

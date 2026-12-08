@@ -1,0 +1,241 @@
+/**
+ * Shared Monthly Receipt-Based Incentive & Commission Calculator
+ *
+ * Rules:
+ * - Period Paid Amount (`periodPaidAmount`) is calculated strictly from `paymentReceipts[]`
+ *   whose `receiptDate` falls inside the selected date window (start..end).
+ *   (Legacy fallback: if a lead has `paidAmount > 0` with no `paymentReceipts`, attributes
+ *   `paidAmount` to `milestoneHistory.convertedAt || milestoneHistory.qualifiedAt || updatedAt`.)
+ * - A lead is Eligible ONLY if `periodPaidAmount >= thresholdAmount` (default ₹10,000)
+ *   collected INSIDE that month/period.
+ *   Example: ₹5,000 last month + ₹5,000 this month => this month paid is ₹5,000 (< ₹10,000) => NOT eligible.
+ * - Sales Advisor Commission = `salesCommissionPct` (default 10%) of eligible `periodPaidAmount`.
+ * - Group Manager Team Commission = `managerCommissionPct` (default 5%) of their team's eligible `periodPaidAmount`.
+ */
+
+const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000
+
+/**
+ * Resolve date window for Dashboard & Incentive Report.
+ * Supports: 'current_month' (default), 'till_date', 'custom', or explicit 'month' (YYYY-MM).
+ */
+export function resolveIncentiveDateWindow({ period = 'current_month', month = '', fromDate = '', toDate = '' } = {}) {
+  const now = new Date()
+  const istNow = new Date(now.getTime() + IST_OFFSET_MS)
+  const istYear = istNow.getUTCFullYear()
+  const istMonth = istNow.getUTCMonth() // 0-indexed
+
+  if (period === 'till_date' || period === 'till_now') {
+    return {
+      period: 'till_date',
+      start: null,
+      end: null,
+      label: 'Till Now',
+      daysLeftInMonth: getDaysLeftInIstMonth(istYear, istMonth, istNow.getUTCDate()),
+      monthKey: `${istYear}-${String(istMonth + 1).padStart(2, '0')}`,
+    }
+  }
+
+  if (period === 'custom' && (fromDate || toDate)) {
+    const start = fromDate ? new Date(`${fromDate}T00:00:00.000+05:30`) : null
+    const end = toDate ? new Date(`${toDate}T23:59:59.999+05:30`) : null
+    return {
+      period: 'custom',
+      start: start && !Number.isNaN(start.getTime()) ? start : null,
+      end: end && !Number.isNaN(end.getTime()) ? end : null,
+      label: `${fromDate || '...'} to ${toDate || '...'}`,
+      daysLeftInMonth: getDaysLeftInIstMonth(istYear, istMonth, istNow.getUTCDate()),
+      monthKey: `${istYear}-${String(istMonth + 1).padStart(2, '0')}`,
+    }
+  }
+
+  // Specific month (YYYY-MM) or Current Month (default)
+  let targetYear = istYear
+  let targetMonth = istMonth
+  if (month && /^\d{4}-\d{2}$/.test(String(month).trim())) {
+    const [yStr, mStr] = String(month).trim().split('-')
+    const y = Number(yStr)
+    const m = Number(mStr) - 1
+    if (Number.isFinite(y) && Number.isFinite(m) && m >= 0 && m <= 11) {
+      targetYear = y
+      targetMonth = m
+    }
+  }
+
+  const start = new Date(Date.UTC(targetYear, targetMonth, 1, 0, 0, 0, 0) - IST_OFFSET_MS)
+  const end = new Date(Date.UTC(targetYear, targetMonth + 1, 0, 23, 59, 59, 999) - IST_OFFSET_MS)
+  const monthLabel = new Date(Date.UTC(targetYear, targetMonth, 15)).toLocaleDateString('en-IN', {
+    month: 'short',
+    year: 'numeric',
+  })
+
+  return {
+    period: 'current_month',
+    start,
+    end,
+    label: monthLabel,
+    daysLeftInMonth: getDaysLeftInIstMonth(istYear, istMonth, istNow.getUTCDate()),
+    monthKey: `${targetYear}-${String(targetMonth + 1).padStart(2, '0')}`,
+  }
+}
+
+function getDaysLeftInIstMonth(year, monthIdx, currentDay) {
+  const daysInMonth = new Date(Date.UTC(year, monthIdx + 1, 0)).getUTCDate()
+  return Math.max(0, daysInMonth - currentDay)
+}
+
+export function getEffectiveIncentiveConfig(settings) {
+  const cfg = settings?.incentiveSettings || {}
+  return {
+    thresholdAmount: Number.isFinite(Number(cfg.thresholdAmount)) ? Number(cfg.thresholdAmount) : 10000,
+    salesCommissionPct: Number.isFinite(Number(cfg.salesCommissionPct)) ? Number(cfg.salesCommissionPct) : 10,
+    managerCommissionPct: Number.isFinite(Number(cfg.managerCommissionPct)) ? Number(cfg.managerCommissionPct) : 5,
+  }
+}
+
+/**
+ * Compute how much a lead paid strictly within [start, end] (or all-time if start & end are null),
+ * and also return the latest payment date within that period.
+ */
+export function computeLeadPeriodPaidDetails(lead, start, end) {
+  const receipts = Array.isArray(lead?.paymentReceipts) ? lead.paymentReceipts : []
+
+  if (receipts.length > 0) {
+    let sum = 0
+    let latestDate = null
+    for (const r of receipts) {
+      const amt = Number(r?.amount) || 0
+      if (amt <= 0) continue
+      const dt = r?.receiptDate ? new Date(r.receiptDate) : r?.createdAt ? new Date(r.createdAt) : null
+      if (start || end) {
+        if (!dt || Number.isNaN(dt.getTime())) continue
+        if (start && dt < start) continue
+        if (end && dt > end) continue
+      }
+      sum += amt
+      if (dt && !Number.isNaN(dt.getTime()) && (!latestDate || dt > latestDate)) {
+        latestDate = dt
+      }
+    }
+    return { periodPaid: sum, lastPaidDate: latestDate }
+  }
+
+  // Legacy fallback: lead has paidAmount without itemized receipts
+  const totalPaid = Number(lead?.paidAmount) || 0
+  if (totalPaid <= 0) return { periodPaid: 0, lastPaidDate: null }
+
+  const refDate =
+    lead?.milestoneHistory?.convertedAt ||
+    lead?.milestoneHistory?.qualifiedAt ||
+    lead?.updatedAt ||
+    lead?.createdAt
+  const dt = refDate ? new Date(refDate) : null
+  if (!start && !end) return { periodPaid: totalPaid, lastPaidDate: dt }
+  if (!dt || Number.isNaN(dt.getTime())) return { periodPaid: 0, lastPaidDate: null }
+  if (start && dt < start) return { periodPaid: 0, lastPaidDate: null }
+  if (end && dt > end) return { periodPaid: 0, lastPaidDate: null }
+  return { periodPaid: totalPaid, lastPaidDate: dt }
+}
+
+export function computeLeadPeriodPaid(lead, start, end) {
+  return computeLeadPeriodPaidDetails(lead, start, end).periodPaid
+}
+
+/**
+ * Evaluate a single lead's incentive eligibility & progress for a given period and config.
+ */
+export function evaluateLeadIncentive(lead, { start, end, thresholdAmount, salesCommissionPct, managerCommissionPct }) {
+  const { periodPaid, lastPaidDate } = computeLeadPeriodPaidDetails(lead, start, end)
+  const lifetimePaid = Number(lead?.paidAmount) || 0
+  const courseFees = lead?.courseFees != null ? Number(lead.courseFees) : null
+  const agreedAmount = lead?.agreedAmount != null ? Number(lead.agreedAmount) : null
+  const discountAmount = Number(lead?.discountAmount) || 0
+  const effectiveFee = agreedAmount != null ? agreedAmount : courseFees
+  const balanceDue = effectiveFee != null ? Math.max(0, effectiveFee - lifetimePaid) : null
+
+  const receipts = Array.isArray(lead?.paymentReceipts) ? lead.paymentReceipts : []
+  let transactions = []
+  if (receipts.length > 0) {
+    transactions = receipts
+      .filter(r => (Number(r?.amount) || 0) > 0)
+      .map((r, idx) => {
+        const dt = r?.receiptDate ? new Date(r.receiptDate) : r?.createdAt ? new Date(r.createdAt) : null
+        const validDt = dt && !Number.isNaN(dt.getTime()) ? dt : null
+        let inPeriod = true
+        if (start || end) {
+          if (!validDt) inPeriod = false
+          else if (start && validDt < start) inPeriod = false
+          else if (end && validDt > end) inPeriod = false
+        }
+        return {
+          id: r?._id ? String(r._id) : `rcpt-${idx}`,
+          amount: Number(r.amount) || 0,
+          receiptDate: validDt,
+          paymentMode: r?.paymentMode || 'UPI',
+          referenceNo: r?.referenceNo || '',
+          note: r?.note || '',
+          recordedBy: r?.recordedBy?.name || 'System',
+          inPeriod,
+        }
+      })
+      .sort((a, b) => {
+        const ta = a.receiptDate ? a.receiptDate.getTime() : 0
+        const tb = b.receiptDate ? b.receiptDate.getTime() : 0
+        return tb - ta
+      })
+  } else if (lifetimePaid > 0) {
+    const refDate =
+      lead?.milestoneHistory?.convertedAt ||
+      lead?.milestoneHistory?.qualifiedAt ||
+      lead?.updatedAt ||
+      lead?.createdAt
+    const dt = refDate ? new Date(refDate) : null
+    const validDt = dt && !Number.isNaN(dt.getTime()) ? dt : null
+    transactions = [
+      {
+        id: 'legacy-paid',
+        amount: lifetimePaid,
+        receiptDate: validDt,
+        paymentMode: 'Recorded Total',
+        referenceNo: '',
+        note: 'Legacy payment record',
+        recordedBy: 'System',
+        inPeriod: periodPaid > 0,
+      },
+    ]
+  }
+
+  const isEligible = periodPaid >= thresholdAmount && thresholdAmount > 0
+  const progressPct =
+    thresholdAmount > 0 ? Math.min(100, Math.round((periodPaid / thresholdAmount) * 100)) : 100
+  const remainingToUnlock = Math.max(0, thresholdAmount - periodPaid)
+  const potentialUnlockCommission = Math.round((thresholdAmount * salesCommissionPct) / 100)
+  const salesCommission = isEligible ? Math.round((periodPaid * salesCommissionPct) / 100) : 0
+  const managerCommission = isEligible ? Math.round((periodPaid * managerCommissionPct) / 100) : 0
+
+  return {
+    leadId: lead._id ? lead._id.toString() : String(lead.id || ''),
+    fullName: lead.fullName || 'Student',
+    phone: lead.phone || '',
+    courseProgram: lead.businessProgramName || lead.courseProgram || '',
+    leadStatus: lead.leadStatus || 'NEW LEAD',
+    assignedRepId: lead.assignedTo?.repId ? String(lead.assignedTo.repId) : '',
+    assignedRepName: lead.assignedTo?.repName || 'Unassigned',
+    groupId: lead.groupId ? String(lead.groupId) : '',
+    courseFees,
+    agreedAmount,
+    discountAmount,
+    balanceDue,
+    lifetimePaid,
+    periodPaid,
+    lastPaidDate,
+    transactions,
+    isEligible,
+    progressPct,
+    remainingToUnlock,
+    potentialUnlockCommission,
+    salesCommission,
+    managerCommission,
+  }
+}
+

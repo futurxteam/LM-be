@@ -5,6 +5,11 @@ import CounselorGroup from '../models/CounselorGroup.js'
 import { wasCounselorPausedAt } from '../utils/counselorUtils.js'
 import { resolveLeadSource, resolveLeadSources, classifyShiftForUser, normalizeUserTimeSets } from '../utils/leadUtils.js'
 import {
+  resolveIncentiveDateWindow,
+  getEffectiveIncentiveConfig,
+  evaluateLeadIncentive,
+} from '../utils/incentiveUtils.js'
+import {
   getOrCreateCrmSettings,
   LEAD_STATUSES,
   BUSINESS_STATUSES,
@@ -15,10 +20,23 @@ import {
 
 export const getStats = async (req, res) => {
   try {
+    const { period = 'current_month', month = '', fromDate = '', toDate = '' } = req.query || {}
+    const dateWindow = resolveIncentiveDateWindow({ period, month, fromDate, toDate })
+    const dateFilter = {}
+    if (dateWindow.start || dateWindow.end) {
+      dateFilter.createdTime = {}
+      if (dateWindow.start) dateFilter.createdTime.$gte = dateWindow.start
+      if (dateWindow.end) dateFilter.createdTime.$lte = dateWindow.end
+    }
+
     // Keep poolCount only for the Assign Pool badge; all report figures & demographics use ASSIGNED leads only
-    const assignedMatch = { assignmentStatus: 'ASSIGNED' }
-    const poolCount = await Lead.countDocuments({ assignmentStatus: 'UNASSIGNED' })
-    const assignedCount = await Lead.countDocuments(assignedMatch)
+    const assignedMatch = { assignmentStatus: 'ASSIGNED', ...dateFilter }
+    const [poolCount, assignedCount, crmSettings] = await Promise.all([
+      Lead.countDocuments({ assignmentStatus: 'UNASSIGNED' }),
+      Lead.countDocuments(assignedMatch),
+      getOrCreateCrmSettings(),
+    ])
+    const incentiveConfig = getEffectiveIncentiveConfig(crmSettings)
     const totalLeads = assignedCount
     const [
       newLeadCount,
@@ -131,60 +149,212 @@ export const getStats = async (req, res) => {
       }
     })
 
-    // 3. Reps Leaderboard directly from MongoDB
-    const salesReps = await User.find({
-      role: { $in: ['sales', 'manager'] },
-      receiveLeads: { $ne: false },
-    }).lean()
-    const repsReport = await Promise.all(
-      salesReps.map(async rep => {
-        const repId = rep._id
-        const repAssigned = await Lead.countDocuments({ 'assignedTo.repId': repId })
-        const repContacted = await Lead.countDocuments({
-          'assignedTo.repId': repId,
-          status: 'Contacted',
-        })
-        const repNotContacted = await Lead.countDocuments({
-          'assignedTo.repId': repId,
-          status: 'Not Contacted',
-        })
-        const repEnrolled = await Lead.countDocuments({
-          'assignedTo.repId': repId,
-          subStatus: { $regex: /enrolled/i },
-        })
+    // 3. Reps Leaderboard & Quick Snapshot (includes Manage-Only Managers as Team-Based Snapshots + Monthly Incentives)
+    const [allStaffReps, allGroups, paidLeadsForIncentives] = await Promise.all([
+      User.find({
+        role: { $in: ['sales', 'manager'] },
+        active: { $ne: false },
+      }).lean(),
+      CounselorGroup.find({}).lean(),
+      Lead.find({
+        assignmentStatus: 'ASSIGNED',
+        $or: [
+          { paidAmount: { $gt: 0 } },
+          { 'paymentReceipts.0': { $exists: true } },
+          { leadStatus: { $in: BUSINESS_STATUSES } },
+        ],
+      })
+        .select('fullName phone businessProgramName courseProgram leadStatus assignedTo groupId courseFees agreedAmount discountAmount paidAmount paymentReceipts milestoneHistory updatedAt createdAt')
+        .lean(),
+    ])
 
-        const attemptsAgg = await Lead.aggregate([
-          { $match: { 'assignedTo.repId': repId } },
-          { $group: { _id: null, totalAttempts: { $sum: '$callAttempts' } } },
-        ])
+    // Evaluate every lead's strict monthly/period paid & incentive eligibility
+    const evaluatedLeads = paidLeadsForIncentives.map(l =>
+      evaluateLeadIncentive(l, {
+        start: dateWindow.start,
+        end: dateWindow.end,
+        ...incentiveConfig,
+      })
+    )
+
+    const groupByManagerId = new Map()
+    allGroups.forEach(g => {
+      if (g.managerId) groupByManagerId.set(String(g.managerId), g)
+    })
+
+    const repsReport = await Promise.all(
+      allStaffReps.map(async rep => {
+        const repId = rep._id
+        const repIdStr = repId.toString()
+        const isManageOnly = Boolean(rep.isGroupManager || rep.role === 'manager') && rep.receiveLeads === false
+        const managedGroup = groupByManagerId.get(repIdStr) || null
+        const teamMemberIdStrs = managedGroup
+          ? Array.from(new Set((managedGroup.memberIds || []).map(String)))
+          : []
+        const teamMemberObjIds = teamMemberIdStrs
+          .filter(id => mongoose.Types.ObjectId.isValid(id))
+          .map(id => new mongoose.Types.ObjectId(id))
+
+        // For Manage-Only managers, scope their snapshot to their managed team!
+        const repMatch = isManageOnly && teamMemberIdStrs.length > 0
+          ? {
+              $or: [
+                { 'assignedTo.repId': { $in: teamMemberObjIds } },
+                { 'assignedTo.repId': { $in: teamMemberIdStrs } },
+              ],
+              ...dateFilter,
+            }
+          : {
+              $or: [{ 'assignedTo.repId': repId }, { 'assignedTo.repId': repIdStr }],
+              ...dateFilter,
+            }
+
+        const [repAssigned, repActive, repContacted, repNotContacted, repEnrolled, attemptsAgg, admissionAgg] =
+          await Promise.all([
+            Lead.countDocuments(repMatch),
+            Lead.countDocuments({
+              ...repMatch,
+              leadStatus: { $nin: ['CONVERTED BUSINESS', 'ONBOARDED BUSINESS', 'LOST', 'NON PROSPECT'] },
+              isDropped: { $ne: true },
+              isCompleted: { $ne: true },
+              isCycleEnded: { $ne: true },
+            }),
+            Lead.countDocuments({ ...repMatch, status: 'Contacted' }),
+            Lead.countDocuments({ ...repMatch, status: 'Not Contacted' }),
+            Lead.countDocuments({ ...repMatch, subStatus: { $regex: /enrolled/i } }),
+            Lead.aggregate([
+              { $match: repMatch },
+              { $group: { _id: null, totalAttempts: { $sum: '$callAttempts' } } },
+            ]),
+            Lead.aggregate([
+              {
+                $match: {
+                  ...repMatch,
+                  leadStatus: { $in: ['CONVERTED BUSINESS', 'ONBOARDED BUSINESS'] },
+                },
+              },
+              {
+                $group: {
+                  _id: null,
+                  admissionCount: { $sum: 1 },
+                  admissionTurnover: { $sum: { $ifNull: ['$courseFees', 0] } },
+                  admissionRevenue: { $sum: { $ifNull: ['$paidAmount', 0] } },
+                },
+              },
+            ]),
+          ])
+
         const totalAttempts = attemptsAgg[0]?.totalAttempts || 0
         const avgAttempts = repAssigned > 0 ? (totalAttempts / repAssigned).toFixed(1) : 0
-
-        const admissionAgg = await Lead.aggregate([
-          {
-            $match: {
-              'assignedTo.repId': repId,
-              leadStatus: { $in: ['CONVERTED BUSINESS', 'ONBOARDED BUSINESS'] },
-            },
-          },
-          {
-            $group: {
-              _id: null,
-              admissionCount: { $sum: 1 },
-              admissionTurnover: { $sum: { $ifNull: ['$courseFees', 0] } },
-              admissionRevenue: { $sum: { $ifNull: ['$paidAmount', 0] } },
-            },
-          },
-        ])
         const adm = admissionAgg[0] || { admissionCount: 0, admissionTurnover: 0, admissionRevenue: 0 }
 
+        // Compute incentive metrics:
+        // For Managers (both Manage-Only AND Manager + Sales), Team Commission applies to the WHOLE team (members + manager)
+        const wholeTeamIdSet = new Set(teamMemberIdStrs)
+        if (managedGroup) wholeTeamIdSet.add(repIdStr)
+
+        const ownEval = evaluatedLeads.filter(e => e.assignedRepId === repIdStr && e.periodPaid > 0)
+        const wholeTeamEval = managedGroup
+          ? evaluatedLeads.filter(e => wholeTeamIdSet.has(e.assignedRepId) && e.periodPaid > 0)
+          : []
+
+        const targetEval = managedGroup ? wholeTeamEval : ownEval
+        const eligibleLeads = targetEval.filter(e => e.isEligible)
+        const inProgressLeads = targetEval.filter(e => !e.isEligible && e.periodPaid > 0)
+
+        const ownEligibleAmount = ownEval.filter(e => e.isEligible).reduce((s, e) => s + e.periodPaid, 0)
+        const teamEligibleAmount = wholeTeamEval.filter(e => e.isEligible).reduce((s, e) => s + e.periodPaid, 0)
+
+        const eligibleAmount = managedGroup ? teamEligibleAmount : ownEligibleAmount
+        const inProgressPaid = inProgressLeads.reduce((s, e) => s + e.periodPaid, 0)
+
+        const commissionEarned = isManageOnly
+          ? 0
+          : Math.round((ownEligibleAmount * incentiveConfig.salesCommissionPct) / 100)
+        const managerCommissionEarned = managedGroup
+          ? Math.round((teamEligibleAmount * incentiveConfig.managerCommissionPct) / 100)
+          : 0
+
+        const eligibleLeadsList = eligibleLeads.map(e => ({
+          leadId: e.leadId,
+          fullName: e.fullName,
+          phone: e.phone,
+          courseProgram: e.courseProgram,
+          leadStatus: e.leadStatus,
+          assignedRepName: e.assignedRepName,
+          courseFees: e.courseFees,
+          agreedAmount: e.agreedAmount,
+          discountAmount: e.discountAmount,
+          balanceDue: e.balanceDue,
+          lifetimePaid: e.lifetimePaid,
+          periodPaid: e.periodPaid,
+          lastPaidDate: e.lastPaidDate,
+          transactions: e.transactions || [],
+        }))
+
+        // All leads that can be completed to unlock incentive (partial payment this period OR business-stage leads not yet eligible)
+        const targetScopeAll = managedGroup
+          ? evaluatedLeads.filter(e => wholeTeamIdSet.has(e.assignedRepId))
+          : evaluatedLeads.filter(e => e.assignedRepId === repIdStr)
+
+        const pctForRep = isManageOnly
+          ? incentiveConfig.managerCommissionPct
+          : managedGroup
+            ? incentiveConfig.salesCommissionPct + incentiveConfig.managerCommissionPct
+            : incentiveConfig.salesCommissionPct
+
+        const completableLeadsList = targetScopeAll
+          .filter(e => !e.isEligible && (e.periodPaid > 0 || BUSINESS_STATUSES.includes(e.leadStatus)))
+          .sort((a, b) => (b.progressPct - a.progressPct) || (b.periodPaid - a.periodPaid))
+          .map(e => ({
+            leadId: e.leadId,
+            fullName: e.fullName,
+            phone: e.phone,
+            courseProgram: e.courseProgram,
+            leadStatus: e.leadStatus,
+            assignedRepName: e.assignedRepName,
+            courseFees: e.courseFees,
+            agreedAmount: e.agreedAmount,
+            balanceDue: e.balanceDue,
+            lifetimePaid: e.lifetimePaid,
+            periodPaid: e.periodPaid,
+            progressPct: e.progressPct,
+            remainingToUnlock: e.remainingToUnlock,
+            potentialUnlockIncentive: Math.round(
+              (incentiveConfig.thresholdAmount *
+                (isManageOnly
+                  ? incentiveConfig.managerCommissionPct
+                  : managedGroup && e.assignedRepId !== repIdStr
+                    ? incentiveConfig.managerCommissionPct
+                    : pctForRep)) /
+                100
+            ),
+          }))
+
+        // Progress % toward unlocking incentive
+        let progressPct = 0
+        let remainingToNextUnlock = incentiveConfig.thresholdAmount
+        if (inProgressLeads.length > 0) {
+          const closest = [...inProgressLeads].sort((a, b) => b.progressPct - a.progressPct)[0]
+          progressPct = closest.progressPct
+          remainingToNextUnlock = closest.remainingToUnlock
+        } else if (eligibleLeads.length > 0) {
+          progressPct = 100
+          remainingToNextUnlock = 0
+        }
+
         return {
-          id: rep._id.toString(),
+          id: repIdStr,
           name: rep.name,
           role: rep.title || rep.role,
           avatar: rep.avatar,
-          specialty: rep.specialty,
+          specialty: isManageOnly && managedGroup ? `Team Manager • ${managedGroup.name}` : rep.specialty,
+          isGroupManager: Boolean(rep.isGroupManager || rep.role === 'manager'),
+          receiveLeads: rep.receiveLeads !== false,
+          isTeamSnapshot: isManageOnly,
+          teamName: managedGroup?.name || '',
           assignedCount: repAssigned,
+          activeCount: repActive,
           contactedCount: repContacted,
           notContactedCount: repNotContacted,
           enrolledCount: repEnrolled,
@@ -193,6 +363,18 @@ export const getStats = async (req, res) => {
           admissionCount: adm.admissionCount || 0,
           admissionTurnover: adm.admissionTurnover || 0,
           admissionRevenue: adm.admissionRevenue || 0,
+          eligibleAmount,
+          eligibleLeadsCount: eligibleLeads.length,
+          eligibleLeadsList,
+          completableLeadsList,
+          inProgressLeadsCount: inProgressLeads.length,
+          inProgressPaid,
+          commissionEarned,
+          teamEligibleAmount,
+          managerCommissionEarned,
+          totalCommissionEarned: isManageOnly ? managerCommissionEarned : commissionEarned + managerCommissionEarned,
+          progressPct,
+          remainingToNextUnlock,
         }
       })
     )
@@ -328,7 +510,7 @@ export const getStats = async (req, res) => {
     }))
 
     const businessAgg = await Lead.aggregate([
-      { $match: { assignmentStatus: 'ASSIGNED', leadStatus: { $in: BUSINESS_STATUSES } } },
+      { $match: { ...assignedMatch, leadStatus: { $in: BUSINESS_STATUSES } } },
       {
         $group: {
           _id: null,
@@ -387,6 +569,13 @@ export const getStats = async (req, res) => {
 
     res.status(200).json({
       success: true,
+      periodMeta: {
+        period: dateWindow.period,
+        label: dateWindow.label,
+        monthKey: dateWindow.monthKey,
+        daysLeftInMonth: dateWindow.daysLeftInMonth,
+      },
+      incentiveConfig,
       totalLeads,
       poolCount,
       newLeadCount,
@@ -2985,6 +3174,16 @@ export const getMyActionSummary = async (req, res) => {
 export const getRoleDashboardOverview = async (req, res) => {
   try {
     const requestedScope = String(req.query.scope || '').toLowerCase()
+    const { period = 'current_month', month = '', fromDate = '', toDate = '' } = req.query || {}
+    const dateWindow = resolveIncentiveDateWindow({ period, month, fromDate, toDate })
+    const dateFilter = {}
+    if (dateWindow.start || dateWindow.end) {
+      dateFilter.createdTime = {}
+      if (dateWindow.start) dateFilter.createdTime.$gte = dateWindow.start
+      if (dateWindow.end) dateFilter.createdTime.$lte = dateWindow.end
+    }
+    const crmSettings = await getOrCreateCrmSettings()
+    const incentiveConfig = getEffectiveIncentiveConfig(crmSettings)
     const callerId = String(req.user?._id || req.user?.id || '')
     const isAdmin = req.user?.role === 'admin'
     const isManager = !isAdmin && (req.user?.role === 'manager' || Boolean(req.user?.isGroupManager))
@@ -3040,6 +3239,7 @@ export const getRoleDashboardOverview = async (req, res) => {
       assignmentStatus: 'ASSIGNED',
       leadStatus: { $ne: 'LOST' },
       ...repFilter,
+      ...dateFilter,
     }
 
     const [
@@ -3065,9 +3265,9 @@ export const getRoleDashboardOverview = async (req, res) => {
       Lead.countDocuments({ ...assignedMatch, leadStatus: 'HOT' }),
       Lead.countDocuments({ ...assignedMatch, leadStatus: 'WARM' }),
       Lead.countDocuments({ ...assignedMatch, leadStatus: 'COLD' }),
-      Lead.countDocuments({ assignmentStatus: 'ASSIGNED', leadStatus: 'LOST', ...repFilter }),
+      Lead.countDocuments({ assignmentStatus: 'ASSIGNED', leadStatus: 'LOST', ...repFilter, ...dateFilter }),
       Lead.aggregate([
-        { $match: { assignmentStatus: 'ASSIGNED', leadStatus: { $in: BUSINESS_STATUSES }, ...repFilter } },
+        { $match: { assignmentStatus: 'ASSIGNED', leadStatus: { $in: BUSINESS_STATUSES }, ...repFilter, ...dateFilter } },
         {
           $group: {
             _id: null,
@@ -3162,6 +3362,7 @@ export const getRoleDashboardOverview = async (req, res) => {
                   assignmentStatus: 'ASSIGNED',
                   leadStatus: { $in: ['CONVERTED BUSINESS', 'ONBOARDED BUSINESS'] },
                   $or: [{ 'assignedTo.repId': rep._id }, { 'assignedTo.repId': rep._id.toString() }],
+                  ...dateFilter,
                 },
               },
               {
@@ -3193,6 +3394,78 @@ export const getRoleDashboardOverview = async (req, res) => {
       )
     }
 
+    // Monthly Receipt-Based Incentive Summary for this Sales Rep / Group Manager
+    const incScopeMatch = isManager
+      ? (() => {
+          const allIds = Array.from(new Set([...(teamRepIds || []), callerId].filter(Boolean)))
+          const objIds = allIds.filter(id => mongoose.Types.ObjectId.isValid(id)).map(id => new mongoose.Types.ObjectId(id))
+          return {
+            assignmentStatus: 'ASSIGNED',
+            $or: [{ 'assignedTo.repId': { $in: objIds } }, { 'assignedTo.repId': { $in: allIds } }],
+          }
+        })()
+      : { assignmentStatus: 'ASSIGNED', ...repFilter }
+
+    const incCandidateLeads = await Lead.find({
+      ...incScopeMatch,
+      $or: [
+        { paidAmount: { $gt: 0 } },
+        { 'paymentReceipts.0': { $exists: true } },
+        { leadStatus: { $in: BUSINESS_STATUSES } },
+      ],
+    })
+      .select('fullName phone businessProgramName courseProgram leadStatus assignedTo groupId courseFees agreedAmount discountAmount paidAmount paymentReceipts milestoneHistory updatedAt createdAt')
+      .lean()
+
+    const evaluatedInc = incCandidateLeads.map(l =>
+      evaluateLeadIncentive(l, { start: dateWindow.start, end: dateWindow.end, ...incentiveConfig })
+    )
+
+    const personalEvaluated = evaluatedInc.filter(e => e.assignedRepId === callerId)
+    const personalEligible = personalEvaluated.filter(e => e.isEligible)
+    const personalInProgress = personalEvaluated
+      .filter(e => !e.isEligible && (e.periodPaid > 0 || BUSINESS_STATUSES.includes(e.leadStatus)))
+      .sort((a, b) => b.progressPct - a.progressPct)
+    const personalEligibleAmount = personalEligible.reduce((s, e) => s + e.periodPaid, 0)
+    const personalCommissionEarned = Math.round((personalEligibleAmount * incentiveConfig.salesCommissionPct) / 100)
+
+    // Whole team (manager + all team members) for Manager Team Commission
+    const teamOnlyEvaluated = isManager ? evaluatedInc : []
+    const teamEligible = teamOnlyEvaluated.filter(e => e.isEligible)
+    const teamInProgress = teamOnlyEvaluated
+      .filter(e => !e.isEligible && (e.periodPaid > 0 || BUSINESS_STATUSES.includes(e.leadStatus)))
+      .sort((a, b) => b.progressPct - a.progressPct)
+    const teamEligibleAmount = teamEligible.reduce((s, e) => s + e.periodPaid, 0)
+    const teamManagerCommissionEarned = Math.round((teamEligibleAmount * incentiveConfig.managerCommissionPct) / 100)
+
+    const incentiveSummary = {
+      config: incentiveConfig,
+      periodMeta: {
+        period: dateWindow.period,
+        label: dateWindow.label,
+        monthKey: dateWindow.monthKey,
+        daysLeftInMonth: dateWindow.daysLeftInMonth,
+      },
+      isManageOnly: isManager && !managerReceivesLeads,
+      personal: {
+        eligibleLeadsCount: personalEligible.length,
+        eligibleAmount: personalEligibleAmount,
+        commissionEarned: personalCommissionEarned,
+        eligibleLeads: personalEligible,
+        inProgressLeads: personalInProgress,
+      },
+      team: isManager
+        ? {
+            teamName,
+            eligibleLeadsCount: teamEligible.length,
+            eligibleAmount: teamEligibleAmount,
+            managerCommissionEarned: teamManagerCommissionEarned,
+            eligibleLeads: teamEligible,
+            inProgressLeads: teamInProgress,
+          }
+        : null,
+    }
+
     res.status(200).json({
       success: true,
       meta: {
@@ -3202,7 +3475,11 @@ export const getRoleDashboardOverview = async (req, res) => {
         canToggleScope,
         teamName,
         teamMemberCount: teamRepsReport.length,
+        period: dateWindow.period,
+        periodLabel: dateWindow.label,
+        daysLeftInMonth: dateWindow.daysLeftInMonth,
       },
+      incentiveSummary,
       newLeadsCount,
       assignedCount,
       contactedCount,
@@ -3226,6 +3503,259 @@ export const getRoleDashboardOverview = async (req, res) => {
       admissionTurnover: biz.admissionTurnover || 0,
       admissionRevenue: biz.admissionRevenue || 0,
       teamRepsReport,
+    })
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message })
+  }
+}
+
+// -------------------------------------------------------------
+// GET /api/stats/incentives - Monthly Receipt-Based Incentive & Commission Report
+// Role-scoped: Admin (all), Group Manager (team + own), Sales Advisor (own)
+// Strict monthly rule: A lead must collect >= thresholdAmount INSIDE the selected period to be eligible.
+// -------------------------------------------------------------
+export const getIncentiveReport = async (req, res) => {
+  try {
+    const { period = 'current_month', month = '', fromDate = '', toDate = '' } = req.query || {}
+    const dateWindow = resolveIncentiveDateWindow({ period, month, fromDate, toDate })
+    const crmSettings = await getOrCreateCrmSettings()
+    const config = getEffectiveIncentiveConfig(crmSettings)
+
+    const callerId = String(req.user?._id || req.user?.id || '')
+    const isAdmin = req.user?.role === 'admin'
+    const isManager = !isAdmin && (req.user?.role === 'manager' || Boolean(req.user?.isGroupManager))
+
+    let allowedRepIdSet = null
+    let managedGroups = []
+
+    if (isAdmin) {
+      managedGroups = await CounselorGroup.find({}).lean()
+    } else if (isManager) {
+      const scope = await resolveManagerReportScope(req.user)
+      allowedRepIdSet = new Set([...(scope.allowedRepIds || []), callerId].map(String))
+      managedGroups = scope.managedGroups || []
+    } else {
+      allowedRepIdSet = new Set([callerId])
+    }
+
+    const repFilter = { role: { $in: ['sales', 'manager'] }, active: { $ne: false } }
+    if (allowedRepIdSet) {
+      const objIds = Array.from(allowedRepIdSet)
+        .filter(id => mongoose.Types.ObjectId.isValid(id))
+        .map(id => new mongoose.Types.ObjectId(id))
+      repFilter._id = { $in: objIds }
+    }
+
+    const [reps, candidateLeads] = await Promise.all([
+      User.find(repFilter).select('name email role title isGroupManager receiveLeads groupId').lean(),
+      Lead.find({
+        assignmentStatus: 'ASSIGNED',
+        $or: [
+          { paidAmount: { $gt: 0 } },
+          { 'paymentReceipts.0': { $exists: true } },
+          { leadStatus: { $in: BUSINESS_STATUSES } },
+        ],
+      })
+        .select('fullName phone businessProgramName courseProgram leadStatus assignedTo groupId courseFees agreedAmount discountAmount paidAmount paymentReceipts milestoneHistory updatedAt createdAt')
+        .lean(),
+    ])
+
+    // Filter leads to role scope and evaluate strict period-paid eligibility
+    const scopedEvaluated = candidateLeads
+      .map(l => evaluateLeadIncentive(l, { start: dateWindow.start, end: dateWindow.end, ...config }))
+      .filter(e => {
+        if (allowedRepIdSet && !allowedRepIdSet.has(e.assignedRepId)) return false
+        return e.periodPaid > 0 || BUSINESS_STATUSES.includes(e.leadStatus)
+      })
+      .sort((a, b) => Number(b.isEligible) - Number(a.isEligible) || b.periodPaid - a.periodPaid)
+
+    // Group Manager map
+    const groupByManagerId = new Map()
+    managedGroups.forEach(g => {
+      if (g.managerId) groupByManagerId.set(String(g.managerId), g)
+    })
+
+    // 1. Per Sales Rep breakdown (excludes Manage-Only managers from Sales Rep table)
+    const bySalesRep = reps
+      .filter(r => r.receiveLeads !== false)
+      .map(r => {
+        const rid = r._id.toString()
+        const repLeads = scopedEvaluated.filter(e => e.assignedRepId === rid)
+        const eligible = repLeads.filter(e => e.isEligible)
+        const inProgress = repLeads.filter(e => !e.isEligible && e.periodPaid > 0)
+        const eligibleAmount = eligible.reduce((s, e) => s + e.periodPaid, 0)
+        const inProgressPaid = inProgress.reduce((s, e) => s + e.periodPaid, 0)
+        const commissionEarned = Math.round((eligibleAmount * config.salesCommissionPct) / 100)
+        let progressPct = 0
+        let remainingToNextUnlock = config.thresholdAmount
+        if (inProgress.length > 0) {
+          const closest = [...inProgress].sort((a, b) => b.progressPct - a.progressPct)[0]
+          progressPct = closest.progressPct
+          remainingToNextUnlock = closest.remainingToUnlock
+        } else if (eligible.length > 0) {
+          progressPct = 100
+          remainingToNextUnlock = 0
+        }
+        const eligibleLeadsList = eligible.map(e => ({
+          leadId: e.leadId,
+          fullName: e.fullName,
+          phone: e.phone,
+          courseProgram: e.courseProgram,
+          leadStatus: e.leadStatus,
+          assignedRepName: e.assignedRepName,
+          courseFees: e.courseFees,
+          agreedAmount: e.agreedAmount,
+          discountAmount: e.discountAmount,
+          balanceDue: e.balanceDue,
+          lifetimePaid: e.lifetimePaid,
+          periodPaid: e.periodPaid,
+          lastPaidDate: e.lastPaidDate,
+          transactions: e.transactions || [],
+        }))
+
+        const completableLeadsList = repLeads
+          .filter(e => !e.isEligible && (e.periodPaid > 0 || BUSINESS_STATUSES.includes(e.leadStatus)))
+          .sort((a, b) => (b.progressPct - a.progressPct) || (b.periodPaid - a.periodPaid))
+          .map(e => ({
+            leadId: e.leadId,
+            fullName: e.fullName,
+            phone: e.phone,
+            courseProgram: e.courseProgram,
+            leadStatus: e.leadStatus,
+            assignedRepName: e.assignedRepName,
+            courseFees: e.courseFees,
+            agreedAmount: e.agreedAmount,
+            balanceDue: e.balanceDue,
+            lifetimePaid: e.lifetimePaid,
+            periodPaid: e.periodPaid,
+            progressPct: e.progressPct,
+            remainingToUnlock: e.remainingToUnlock,
+            potentialUnlockIncentive: Math.round((config.thresholdAmount * config.salesCommissionPct) / 100),
+          }))
+
+        return {
+          repId: rid,
+          name: r.name,
+          title: r.title || 'Admissions Counselor',
+          eligibleLeadsCount: eligible.length,
+          eligibleAmount,
+          eligibleLeadsList,
+          completableLeadsList,
+          commissionEarned,
+          inProgressLeadsCount: inProgress.length,
+          inProgressPaid,
+          progressPct,
+          remainingToNextUnlock,
+        }
+      })
+      .sort((a, b) => b.commissionEarned - a.commissionEarned || b.eligibleAmount - a.eligibleAmount)
+
+    // 2. Per Group Manager breakdown (5% Team Incentive + Personal 10% if not Manage-Only)
+    const byManager = reps
+      .filter(r => Boolean(r.isGroupManager || r.role === 'manager'))
+      .map(m => {
+        const mid = m._id.toString()
+        const grp = groupByManagerId.get(mid) || null
+        const memberSet = new Set((grp?.memberIds || []).map(String))
+        memberSet.add(mid)
+        const isManageOnly = m.receiveLeads === false
+        // Team leads for manager override: WHOLE team (all members + manager)
+        const teamLeads = scopedEvaluated.filter(e => memberSet.has(e.assignedRepId))
+        const teamEligible = teamLeads.filter(e => e.isEligible)
+        const teamInProgress = teamLeads.filter(e => !e.isEligible && e.periodPaid > 0)
+        const teamEligibleAmount = teamEligible.reduce((s, e) => s + e.periodPaid, 0)
+        const managerCommissionEarned = Math.round((teamEligibleAmount * config.managerCommissionPct) / 100)
+
+        const ownLeads = isManageOnly ? [] : scopedEvaluated.filter(e => e.assignedRepId === mid && e.isEligible)
+        const personalEligibleAmount = ownLeads.reduce((s, e) => s + e.periodPaid, 0)
+        const personalCommissionEarned = Math.round((personalEligibleAmount * config.salesCommissionPct) / 100)
+
+        const eligibleLeadsList = teamEligible.map(e => ({
+          leadId: e.leadId,
+          fullName: e.fullName,
+          phone: e.phone,
+          courseProgram: e.courseProgram,
+          leadStatus: e.leadStatus,
+          assignedRepName: e.assignedRepName,
+          courseFees: e.courseFees,
+          agreedAmount: e.agreedAmount,
+          discountAmount: e.discountAmount,
+          balanceDue: e.balanceDue,
+          lifetimePaid: e.lifetimePaid,
+          periodPaid: e.periodPaid,
+          lastPaidDate: e.lastPaidDate,
+          transactions: e.transactions || [],
+        }))
+
+        const completableLeadsList = teamLeads
+          .filter(e => !e.isEligible && (e.periodPaid > 0 || BUSINESS_STATUSES.includes(e.leadStatus)))
+          .sort((a, b) => (b.progressPct - a.progressPct) || (b.periodPaid - a.periodPaid))
+          .map(e => {
+            const pct = isManageOnly
+              ? config.managerCommissionPct
+              : e.assignedRepId === mid
+                ? config.salesCommissionPct + config.managerCommissionPct
+                : config.managerCommissionPct
+            return {
+              leadId: e.leadId,
+              fullName: e.fullName,
+              phone: e.phone,
+              courseProgram: e.courseProgram,
+              leadStatus: e.leadStatus,
+              assignedRepName: e.assignedRepName,
+              courseFees: e.courseFees,
+              agreedAmount: e.agreedAmount,
+              balanceDue: e.balanceDue,
+              lifetimePaid: e.lifetimePaid,
+              periodPaid: e.periodPaid,
+              progressPct: e.progressPct,
+              remainingToUnlock: e.remainingToUnlock,
+              potentialUnlockIncentive: Math.round((config.thresholdAmount * pct) / 100),
+            }
+          })
+
+        return {
+          managerId: mid,
+          name: m.name,
+          teamName: grp?.name || 'Unassigned Group',
+          isManageOnly,
+          teamEligibleLeadsCount: teamEligible.length,
+          teamInProgressLeadsCount: teamInProgress.length,
+          teamEligibleAmount,
+          eligibleLeadsList,
+          completableLeadsList,
+          managerCommissionEarned,
+          personalEligibleAmount,
+          personalCommissionEarned,
+          totalCommissionEarned: managerCommissionEarned + personalCommissionEarned,
+        }
+      })
+      .sort((a, b) => b.totalCommissionEarned - a.totalCommissionEarned)
+
+    const totalEligibleRevenue = scopedEvaluated.filter(e => e.isEligible).reduce((s, e) => s + e.periodPaid, 0)
+    const totalSalesCommission = bySalesRep.reduce((s, r) => s + r.commissionEarned, 0)
+    const totalManagerCommission = byManager.reduce((s, m) => s + m.managerCommissionEarned, 0)
+
+    res.status(200).json({
+      success: true,
+      config,
+      periodMeta: {
+        period: dateWindow.period,
+        label: dateWindow.label,
+        monthKey: dateWindow.monthKey,
+        daysLeftInMonth: dateWindow.daysLeftInMonth,
+      },
+      summary: {
+        totalEligibleRevenue,
+        totalSalesCommission,
+        totalManagerCommission,
+        totalPayout: totalSalesCommission + totalManagerCommission,
+        eligibleLeadsCount: scopedEvaluated.filter(e => e.isEligible).length,
+        inProgressLeadsCount: scopedEvaluated.filter(e => !e.isEligible && e.periodPaid > 0).length,
+      },
+      bySalesRep,
+      byManager,
+      leads: scopedEvaluated,
     })
   } catch (error) {
     res.status(500).json({ success: false, message: error.message })

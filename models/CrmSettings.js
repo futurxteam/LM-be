@@ -140,6 +140,11 @@ const crmSettingsSchema = new mongoose.Schema(
     allowAdminBusinessFieldException: { type: Boolean, default: true },
     allowSalesFinancialEdit: { type: Boolean, default: true },
     shiftRoutingEnabled: { type: Boolean, default: false },
+    incentiveSettings: {
+      thresholdAmount: { type: Number, default: 10000, min: 0 },
+      salesCommissionPct: { type: Number, default: 10, min: 0, max: 100 },
+      managerCommissionPct: { type: Number, default: 5, min: 0, max: 100 },
+    },
     outcomeCategories: { type: [outcomeCategorySchema], default: () => DEFAULT_OUTCOME_CATEGORIES },
     lostReasons: { type: [String], default: () => DEFAULT_LOST_REASONS },
     leadSources: { type: [String], default: () => DEFAULT_LEAD_SOURCES },

@@ -22,6 +22,7 @@ import { allocateLead } from '../services/allocationService.js'
 import { isCounselorPaused } from '../utils/counselorUtils.js'
 import { notifyTelegramEvent, formatMoneyIN } from '../services/telegramService.js'
 import { findDuplicateLeadByPhone, normalizePhone, resolveLeadSource, getIstClock } from '../utils/leadUtils.js'
+import { resolveIncentiveDateWindow } from '../utils/incentiveUtils.js'
 
 /**
  * Escape special regex characters so phone numbers with '+' or symbols never crash RegExp
@@ -823,6 +824,9 @@ export const getLeads = async (req, res) => {
       recyclableOnly,
       qualification,
       search,
+      period,
+      fromDate,
+      toDate,
       page,
       limit,
     } = req.query
@@ -932,6 +936,21 @@ export const getLeads = async (req, res) => {
 
     if (qualification && qualification !== 'All') {
       andConditions.push({ qualification: new RegExp(qualification, 'i') })
+    }
+
+    // Optional date range filter (used by Master Company Leads Directory: current_month | till_date | custom)
+    if (period && period !== 'till_date' && period !== 'till_now') {
+      const dateWindow = resolveIncentiveDateWindow({
+        period,
+        fromDate: fromDate || '',
+        toDate: toDate || '',
+      })
+      if (dateWindow.start || dateWindow.end) {
+        const timeCond = {}
+        if (dateWindow.start) timeCond.$gte = dateWindow.start
+        if (dateWindow.end) timeCond.$lte = dateWindow.end
+        andConditions.push({ createdTime: timeCond })
+      }
     }
 
     const searchCond = buildLeadSearchCondition(search)
