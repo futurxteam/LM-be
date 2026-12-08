@@ -680,6 +680,7 @@ export const getAdvancedReports = async (req, res) => {
       repId,
       groupId,
       programName,
+      period = 'current_month',
       fromDate,
       toDate,
       search,
@@ -706,15 +707,16 @@ export const getAdvancedReports = async (req, res) => {
     if (scope.allowedRepIds && scope.allowedRepIds.length > 0) {
       andConditions.push({ 'assignedTo.repId': { $in: buildRepIdVariants(scope.allowedRepIds) } })
     }
-    if (fromDate || toDate) {
+    const dateWindow = resolveIncentiveDateWindow({
+      period: fromDate || toDate ? 'custom' : period,
+      fromDate,
+      toDate,
+    })
+    if (dateWindow.start || dateWindow.end) {
       const dateFilter = {}
-      if (fromDate) dateFilter.$gte = new Date(fromDate)
-      if (toDate) {
-        const end = new Date(toDate)
-        end.setHours(23, 59, 59, 999)
-        dateFilter.$lte = end
-      }
-      andConditions.push({ createdAt: dateFilter })
+      if (dateWindow.start) dateFilter.$gte = dateWindow.start
+      if (dateWindow.end) dateFilter.$lte = dateWindow.end
+      andConditions.push({ createdTime: dateFilter })
     }
     if (repId && repId !== 'All') {
       if (mongoose.Types.ObjectId.isValid(repId)) {
