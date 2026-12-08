@@ -723,7 +723,15 @@ export async function applyLifecycleUpdate(lead, payload, actor, settings) {
         lead.completedAt = lead.completedAt || new Date()
         if (isAdmin) {
           lead.leadStatus = 'ONBOARDED BUSINESS'
+          lead.selectedCategory = 'onboarded_business'
+          lead.selectedCategoryLabel = 'Onboarded Business'
+          lead.isCycleEnded = true
+          lead.cycleEndReason = 'ONBOARDED'
+          lead.canRecycle = false
           lead.milestoneHistory = lead.milestoneHistory || {}
+          if (!lead.milestoneHistory.convertedAt) {
+            lead.milestoneHistory.convertedAt = new Date()
+          }
           if (!lead.milestoneHistory.onboardedAt) {
             lead.milestoneHistory.onboardedAt = new Date()
           }
