@@ -166,53 +166,59 @@ export async function allocateLead(formId, options = {}) {
       }
     }
 
-    // 6. Multiple Counselors -> Capacity-Aware Round-Robin (Active Open Leads Only)
+    // 6. Multiple Counselors -> True Circular Turn-by-Turn Round-Robin (Oldest lastAssignedAt first)
+    // Ensures equal distribution across all active counselors on the day regardless of old active backlog
+    // (e.g. a fresh rep with 2 active leads and senior reps with 30+ active leads rotate 1-by-1: A -> B -> C -> D -> A).
+    const istOffsetMs = 5.5 * 60 * 60 * 1000
+    const istNow = new Date(now.getTime() + istOffsetMs)
+    const startOfIstToday = new Date(
+      Date.UTC(istNow.getUTCFullYear(), istNow.getUTCMonth(), istNow.getUTCDate(), 0, 0, 0, 0) - istOffsetMs
+    )
+
     const counselorStats = await Promise.all(
       shiftTierCandidates.map(async counselor => {
-        const activeCount = await Lead.countDocuments({
+        const repMatch = {
           $or: [
             { 'assignedTo.repId': counselor._id },
             { 'assignedTo.repId': String(counselor._id) },
           ],
-          leadStatus: { $nin: ['CONVERTED BUSINESS', 'ONBOARDED BUSINESS', 'LOST', 'NON PROSPECT'] },
-          isDropped: { $ne: true },
-          isCompleted: { $ne: true },
-          isCycleEnded: { $ne: true },
-        })
+        }
+        const [lastLead, assignedTodayCount] = await Promise.all([
+          Lead.findOne(repMatch)
+            .sort({ 'assignedTo.assignedAt': -1, createdAt: -1 })
+            .select('assignedTo.assignedAt createdAt')
+            .lean(),
+          Lead.countDocuments({
+            ...repMatch,
+            'assignedTo.assignedAt': { $gte: startOfIstToday },
+          }),
+        ])
 
-        const resolvedCount = await Lead.countDocuments({
-          $and: [
-            {
-              $or: [
-                { 'assignedTo.repId': counselor._id },
-                { 'assignedTo.repId': String(counselor._id) },
-              ],
-            },
-            {
-              $or: [{ isDropped: true }, { isCompleted: true }, { isCycleEnded: true }],
-            },
-          ],
-        })
+        const lastTs = lastLead?.assignedTo?.assignedAt || lastLead?.createdAt || null
+        const lastAssignedMs = lastTs ? new Date(lastTs).getTime() : 0
 
         return {
           counselor,
-          activeCount,
-          resolvedCount,
+          lastAssignedMs,
+          assignedTodayCount,
         }
       })
     )
 
     counselorStats.sort((a, b) => {
-      if (a.activeCount !== b.activeCount) {
-        return a.activeCount - b.activeCount
+      if (a.lastAssignedMs !== b.lastAssignedMs) {
+        return a.lastAssignedMs - b.lastAssignedMs
       }
-      return b.resolvedCount - a.resolvedCount
+      if (a.assignedTodayCount !== b.assignedTodayCount) {
+        return a.assignedTodayCount - b.assignedTodayCount
+      }
+      return String(a.counselor._id).localeCompare(String(b.counselor._id))
     })
 
     const chosen = counselorStats[0].counselor
     const chosenShiftType = matchedTimeSetByRepId.get(String(chosen._id)) || 'Anytime'
     console.log(
-      `⚖️ [Allocation Engine] Capacity Round-Robin (${chosenShiftType}, ${shiftTierCandidates.length} counselors): Selected "${chosen.name}" (Active Backlog: ${counselorStats[0].activeCount})`
+      `⚖️ [Allocation Engine] Circular Round-Robin (${chosenShiftType}, ${shiftTierCandidates.length} counselors): Selected "${chosen.name}" (Assigned Today: ${counselorStats[0].assignedTodayCount})`
     )
 
     if (form && config) {

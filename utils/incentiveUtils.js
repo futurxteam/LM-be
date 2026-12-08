@@ -1,19 +1,26 @@
 /**
- * Shared Monthly Receipt-Based Incentive & Commission Calculator
+ * Shared Cumulative Receipt-Based Incentive Calculator
  *
  * Rules:
- * - Period Paid Amount (`periodPaidAmount`) is calculated strictly from `paymentReceipts[]`
- *   whose `receiptDate` falls inside the selected date window (start..end).
- *   (Legacy fallback: if a lead has `paidAmount > 0` with no `paymentReceipts`, attributes
- *   `paidAmount` to `milestoneHistory.convertedAt || milestoneHistory.qualifiedAt || updatedAt`.)
- * - A lead is Eligible ONLY if `periodPaidAmount >= thresholdAmount` (default ₹10,000)
- *   collected INSIDE that month/period.
- *   Example: ₹5,000 last month + ₹5,000 this month => this month paid is ₹5,000 (< ₹10,000) => NOT eligible.
- * - Sales Advisor Commission = `salesCommissionPct` (default 10%) of eligible `periodPaidAmount`.
- * - Group Manager Team Commission = `managerCommissionPct` (default 5%) of their team's eligible `periodPaidAmount`.
+ * - Strictly `CONVERTED BUSINESS` and `ONBOARDED BUSINESS` leads qualify for incentive
+ *   (`QUALIFIED BUSINESS` does not count as eligible until converted & reaching threshold).
+ * - Cumulative Threshold Unlock (default ₹10,000):
+ *   - `paidBeforePeriod` = sum of receipts before period start
+ *   - `paidInPeriod` = sum of receipts inside [start, end]
+ *   - `cumulativeAtEnd` = paidBeforePeriod + paidInPeriod
+ *   - If Converted/Onboarded & `paidBeforePeriod < threshold && cumulativeAtEnd >= threshold`:
+ *     Unlocks during this period -> Eligible amount = `cumulativeAtEnd` (e.g. ₹5k Nov + ₹5k Dec = ₹10k in Dec).
+ *   - If Converted/Onboarded & `paidBeforePeriod >= threshold && paidInPeriod > 0`:
+ *     Already unlocked earlier -> Eligible amount = `paidInPeriod` (new installment only, no double counting).
+ *   - If Converted/Onboarded & `paidBeforePeriod >= threshold && paidInPeriod === 0`:
+ *     Already counted in an earlier period -> `0` in this period (`alreadyUnlockedEarlier: true`).
+ * - Sales Incentive = `salesCommissionPct` (default 10%) on own eligible amount.
+ * - Group Manager Team Incentive = `managerCommissionPct` (default 5%) on team members' eligible amount ONLY
+ *   (manager's own personal leads are kept strictly separate under 10% personal incentive).
  */
 
 const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000
+export const ELIGIBLE_INCENTIVE_STATUSES = ['CONVERTED BUSINESS', 'ONBOARDED BUSINESS']
 
 /**
  * Resolve date window for Dashboard & Incentive Report.
@@ -101,28 +108,41 @@ export function computeLeadPeriodPaidDetails(lead, start, end) {
   const receipts = Array.isArray(lead?.paymentReceipts) ? lead.paymentReceipts : []
 
   if (receipts.length > 0) {
-    let sum = 0
+    let paidBeforePeriod = 0
+    let paidInPeriod = 0
     let latestDate = null
     for (const r of receipts) {
       const amt = Number(r?.amount) || 0
       if (amt <= 0) continue
       const dt = r?.receiptDate ? new Date(r.receiptDate) : r?.createdAt ? new Date(r.createdAt) : null
+      const validDt = dt && !Number.isNaN(dt.getTime()) ? dt : null
       if (start || end) {
-        if (!dt || Number.isNaN(dt.getTime())) continue
-        if (start && dt < start) continue
-        if (end && dt > end) continue
+        if (!validDt) continue
+        if (start && validDt < start) {
+          paidBeforePeriod += amt
+          continue
+        }
+        if (end && validDt > end) continue
       }
-      sum += amt
-      if (dt && !Number.isNaN(dt.getTime()) && (!latestDate || dt > latestDate)) {
-        latestDate = dt
+      paidInPeriod += amt
+      if (validDt && (!latestDate || validDt > latestDate)) {
+        latestDate = validDt
       }
     }
-    return { periodPaid: sum, lastPaidDate: latestDate }
+    return {
+      paidBeforePeriod,
+      paidInPeriod,
+      cumulativeAtEnd: paidBeforePeriod + paidInPeriod,
+      periodPaid: paidInPeriod,
+      lastPaidDate: latestDate,
+    }
   }
 
   // Legacy fallback: lead has paidAmount without itemized receipts
   const totalPaid = Number(lead?.paidAmount) || 0
-  if (totalPaid <= 0) return { periodPaid: 0, lastPaidDate: null }
+  if (totalPaid <= 0) {
+    return { paidBeforePeriod: 0, paidInPeriod: 0, cumulativeAtEnd: 0, periodPaid: 0, lastPaidDate: null }
+  }
 
   const refDate =
     lead?.milestoneHistory?.convertedAt ||
@@ -130,11 +150,38 @@ export function computeLeadPeriodPaidDetails(lead, start, end) {
     lead?.updatedAt ||
     lead?.createdAt
   const dt = refDate ? new Date(refDate) : null
-  if (!start && !end) return { periodPaid: totalPaid, lastPaidDate: dt }
-  if (!dt || Number.isNaN(dt.getTime())) return { periodPaid: 0, lastPaidDate: null }
-  if (start && dt < start) return { periodPaid: 0, lastPaidDate: null }
-  if (end && dt > end) return { periodPaid: 0, lastPaidDate: null }
-  return { periodPaid: totalPaid, lastPaidDate: dt }
+  const validDt = dt && !Number.isNaN(dt.getTime()) ? dt : null
+  if (!start && !end) {
+    return {
+      paidBeforePeriod: 0,
+      paidInPeriod: totalPaid,
+      cumulativeAtEnd: totalPaid,
+      periodPaid: totalPaid,
+      lastPaidDate: validDt,
+    }
+  }
+  if (!validDt) {
+    return { paidBeforePeriod: 0, paidInPeriod: 0, cumulativeAtEnd: 0, periodPaid: 0, lastPaidDate: null }
+  }
+  if (start && validDt < start) {
+    return {
+      paidBeforePeriod: totalPaid,
+      paidInPeriod: 0,
+      cumulativeAtEnd: totalPaid,
+      periodPaid: 0,
+      lastPaidDate: null,
+    }
+  }
+  if (end && validDt > end) {
+    return { paidBeforePeriod: 0, paidInPeriod: 0, cumulativeAtEnd: 0, periodPaid: 0, lastPaidDate: null }
+  }
+  return {
+    paidBeforePeriod: 0,
+    paidInPeriod: totalPaid,
+    cumulativeAtEnd: totalPaid,
+    periodPaid: totalPaid,
+    lastPaidDate: validDt,
+  }
 }
 
 export function computeLeadPeriodPaid(lead, start, end) {
@@ -142,11 +189,11 @@ export function computeLeadPeriodPaid(lead, start, end) {
 }
 
 /**
- * Evaluate a single lead's incentive eligibility & progress for a given period and config.
+ * Evaluate a single lead's cumulative Converted/Onboarded incentive eligibility & progress.
  */
 export function evaluateLeadIncentive(lead, { start, end, thresholdAmount, salesCommissionPct, managerCommissionPct }) {
-  const { periodPaid, lastPaidDate } = computeLeadPeriodPaidDetails(lead, start, end)
-  const lifetimePaid = Number(lead?.paidAmount) || 0
+  const { paidBeforePeriod, paidInPeriod, cumulativeAtEnd, lastPaidDate } = computeLeadPeriodPaidDetails(lead, start, end)
+  const lifetimePaid = Number(lead?.paidAmount) || cumulativeAtEnd || 0
   const courseFees = lead?.courseFees != null ? Number(lead.courseFees) : null
   const agreedAmount = lead?.agreedAmount != null ? Number(lead.agreedAmount) : null
   const discountAmount = Number(lead?.discountAmount) || 0
@@ -200,18 +247,46 @@ export function evaluateLeadIncentive(lead, { start, end, thresholdAmount, sales
         referenceNo: '',
         note: 'Legacy payment record',
         recordedBy: 'System',
-        inPeriod: periodPaid > 0,
+        inPeriod: paidInPeriod > 0,
       },
     ]
   }
 
-  const isEligible = periodPaid >= thresholdAmount && thresholdAmount > 0
-  const progressPct =
-    thresholdAmount > 0 ? Math.min(100, Math.round((periodPaid / thresholdAmount) * 100)) : 100
-  const remainingToUnlock = Math.max(0, thresholdAmount - periodPaid)
+  const normalizedStatus = String(lead?.leadStatus || 'NEW LEAD').toUpperCase()
+  const isEligibleStage = ELIGIBLE_INCENTIVE_STATUSES.includes(normalizedStatus)
+
+  let isEligible = false
+  let eligibleAmount = 0
+  let alreadyUnlockedEarlier = false
+
+  if (isEligibleStage && thresholdAmount > 0 && cumulativeAtEnd >= thresholdAmount) {
+    if (!start && !end) {
+      // Till Now
+      isEligible = true
+      eligibleAmount = cumulativeAtEnd
+    } else if (paidBeforePeriod < thresholdAmount) {
+      // Crossed threshold during this period -> full cumulative amount unlocks in this period
+      isEligible = true
+      eligibleAmount = cumulativeAtEnd
+    } else if (paidInPeriod > 0) {
+      // Already crossed before this period, new installment paid in this period -> new installment counts
+      isEligible = true
+      eligibleAmount = paidInPeriod
+    } else {
+      // Already unlocked in an earlier period and no new payment in this period
+      alreadyUnlockedEarlier = true
+    }
+  }
+
+  const rawProgressPct =
+    thresholdAmount > 0 ? Math.min(100, Math.round((cumulativeAtEnd / thresholdAmount) * 100)) : 100
+  const progressPct = isEligible || alreadyUnlockedEarlier
+    ? 100
+    : (!isEligibleStage && rawProgressPct >= 100 ? 99 : rawProgressPct)
+  const remainingToUnlock = isEligible || alreadyUnlockedEarlier ? 0 : Math.max(0, thresholdAmount - cumulativeAtEnd)
   const potentialUnlockCommission = Math.round((thresholdAmount * salesCommissionPct) / 100)
-  const salesCommission = isEligible ? Math.round((periodPaid * salesCommissionPct) / 100) : 0
-  const managerCommission = isEligible ? Math.round((periodPaid * managerCommissionPct) / 100) : 0
+  const salesCommission = isEligible ? Math.round((eligibleAmount * salesCommissionPct) / 100) : 0
+  const managerCommission = isEligible ? Math.round((eligibleAmount * managerCommissionPct) / 100) : 0
 
   return {
     leadId: lead._id ? lead._id.toString() : String(lead.id || ''),
@@ -227,10 +302,15 @@ export function evaluateLeadIncentive(lead, { start, end, thresholdAmount, sales
     discountAmount,
     balanceDue,
     lifetimePaid,
-    periodPaid,
+    paidBeforePeriod,
+    paidInPeriod,
+    cumulativeAtEnd,
+    eligibleAmount,
+    periodPaid: isEligible ? eligibleAmount : paidInPeriod,
     lastPaidDate,
     transactions,
     isEligible,
+    alreadyUnlockedEarlier,
     progressPct,
     remainingToUnlock,
     potentialUnlockCommission,

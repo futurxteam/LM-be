@@ -12,6 +12,7 @@ import {
   getMyActionSummary,
   getRoleDashboardOverview,
   getIncentiveReport,
+  getReportLeads,
 } from '../controllers/statsController.js'
 import { requireAdminOrManager, requireAuth } from '../middleware/authMiddleware.js'
 
@@ -31,5 +32,6 @@ router.get('/demographics/leads', requireAdminOrManager, getDemographicsLeads)
 router.get('/overtime-report', requireAdminOrManager, getOvertimeReport)
 router.get('/admission-revenue', requireAuth, getAdmissionRevenueReport)
 router.get('/incentives', requireAuth, getIncentiveReport)
+router.get('/report-leads', requireAuth, getReportLeads)
 
 export default router

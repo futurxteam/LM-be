@@ -136,23 +136,27 @@ async function pickRoundRobinCounselor(excludeRepId = null) {
     : allActiveReps
   const pool = filtered.length > 0 ? filtered : allActiveReps
 
+  // Circular turn-by-turn round-robin (oldest lastAssignedAt first) so leads distribute equally across all active reps
   const stats = await Promise.all(
     pool.map(async rep => {
-      const activeCount = await Lead.countDocuments({
+      const lastLead = await Lead.findOne({
         $or: [
           { 'assignedTo.repId': rep._id },
           { 'assignedTo.repId': String(rep._id) },
         ],
-        leadStatus: { $nin: ['CONVERTED BUSINESS', 'ONBOARDED BUSINESS', 'LOST', 'NON PROSPECT'] },
-        isDropped: { $ne: true },
-        isCompleted: { $ne: true },
-        isCycleEnded: { $ne: true },
       })
-      return { rep, activeCount }
+        .sort({ 'assignedTo.assignedAt': -1, createdAt: -1 })
+        .select('assignedTo.assignedAt createdAt')
+        .lean()
+      const lastTs = lastLead?.assignedTo?.assignedAt || lastLead?.createdAt || null
+      return { rep, lastAssignedMs: lastTs ? new Date(lastTs).getTime() : 0 }
     })
   )
 
-  stats.sort((a, b) => a.activeCount - b.activeCount)
+  stats.sort((a, b) => {
+    if (a.lastAssignedMs !== b.lastAssignedMs) return a.lastAssignedMs - b.lastAssignedMs
+    return String(a.rep._id).localeCompare(String(b.rep._id))
+  })
   return stats[0]?.rep || null
 }
 
@@ -717,6 +721,13 @@ export async function applyLifecycleUpdate(lead, payload, actor, settings) {
       if (lead.isCompleted) {
         lead.isDropped = false
         lead.completedAt = lead.completedAt || new Date()
+        if (isAdmin) {
+          lead.leadStatus = 'ONBOARDED BUSINESS'
+          lead.milestoneHistory = lead.milestoneHistory || {}
+          if (!lead.milestoneHistory.onboardedAt) {
+            lead.milestoneHistory.onboardedAt = new Date()
+          }
+        }
       }
     }
     if (isDropped !== undefined) {
