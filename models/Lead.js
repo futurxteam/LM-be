@@ -257,6 +257,7 @@ const leadSchema = new mongoose.Schema(
       setAt: { type: Date, default: null },
     },
     paidAmount: { type: Number, default: null, min: 0 },
+    refundedAmount: { type: Number, default: 0, min: 0 },
     overpaidFlag: { type: Boolean, default: false },
     paymentReceipts: [paymentReceiptSchema],
     milestoneHistory: {

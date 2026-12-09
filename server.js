@@ -19,6 +19,7 @@ import studentRoutes from './routes/studentRoutes.js'
 import referralRoutes from './routes/referralRoutes.js'
 import discountApprovalRoutes from './routes/discountApprovalRoutes.js'
 import publicFormRoutes from './routes/publicFormRoutes.js'
+import leadManagementRoutes from './routes/leadManagementRoutes.js'
 import { attachUser } from './middleware/authMiddleware.js'
 import { startMetaCron } from './services/metaCron.js'
 
@@ -78,6 +79,7 @@ app.use('/api/students', studentRoutes)
 app.use('/api/referrals', referralRoutes)
 app.use('/api/discounts', discountApprovalRoutes)
 app.use('/api/public-forms', publicFormRoutes)
+app.use('/api/lead-management', leadManagementRoutes)
 
 // Health Check
 app.get('/', (req, res) => {
