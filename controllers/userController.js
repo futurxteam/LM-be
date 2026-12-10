@@ -1,6 +1,7 @@
 import mongoose from 'mongoose'
 import User from '../models/User.js'
 import Lead from '../models/Lead.js'
+import CounselorGroup from '../models/CounselorGroup.js'
 import { BUSINESS_STATUSES, getOrCreateCrmSettings } from '../models/CrmSettings.js'
 import { normalizeUserTimeSets } from '../utils/leadUtils.js'
 import { sendTestTelegramAlert, generateUserTelegramConnectLink, processTelegramLinkUpdates } from '../services/telegramService.js'
