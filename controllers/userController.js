@@ -262,6 +262,20 @@ export const getUserHistory = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Staff member not found' })
     }
 
+    // If caller is a Group Manager (not Admin), restrict to their own managed team members
+    if (req.user?.role !== 'admin') {
+      const callerId = String(req.user?._id || req.user?.id || '')
+      const callerObjId = mongoose.Types.ObjectId.isValid(callerId) ? new mongoose.Types.ObjectId(callerId) : null
+      const managedGroups = await CounselorGroup.find({
+        $or: [...(callerObjId ? [{ managerId: callerObjId }] : []), { managerId: callerId }],
+      }).lean()
+      const allowedSet = new Set([callerId])
+      managedGroups.forEach(g => (g.memberIds || []).forEach(m => allowedSet.add(String(m))))
+      if (!allowedSet.has(String(user._id))) {
+        return res.status(403).json({ success: false, message: 'You can only view activity history for members of your own team.' })
+      }
+    }
+
     const idStr = user._id.toString()
     const baseHistoryQuery = buildUserLeadHistoryQuery(user._id)
 
@@ -1256,6 +1270,101 @@ export const registerFcmToken = async (req, res) => {
     await user.save()
 
     res.status(200).json({ success: true, message: 'Push notification token registered.' })
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message })
+  }
+}
+
+// GET /api/users/my-team - Group Manager Team Management (sees ONLY their managed team members)
+export const getMyTeamUsers = async (req, res) => {
+  try {
+    const callerId = String(req.user?._id || req.user?.id || '')
+    const isAdmin = req.user?.role === 'admin'
+    let memberIds = []
+    let teamNames = []
+
+    if (isAdmin) {
+      const allSales = await User.find({ role: { $in: ['sales', 'manager'] } }).select('_id').lean()
+      memberIds = allSales.map(u => u._id)
+      teamNames = ['All Teams']
+    } else {
+      const callerObjId = mongoose.Types.ObjectId.isValid(callerId) ? new mongoose.Types.ObjectId(callerId) : null
+      const managedGroups = await CounselorGroup.find({
+        $or: [...(callerObjId ? [{ managerId: callerObjId }] : []), { managerId: callerId }],
+      }).lean()
+      teamNames = managedGroups.map(g => g.name).filter(Boolean)
+      const idSet = new Set()
+      managedGroups.forEach(g => {
+        ;(g.memberIds || []).forEach(mid => idSet.add(String(mid)))
+      })
+      memberIds = Array.from(idSet)
+        .filter(id => mongoose.Types.ObjectId.isValid(id))
+        .map(id => new mongoose.Types.ObjectId(id))
+    }
+
+    if (memberIds.length === 0) {
+      return res.status(200).json({ success: true, teamName: teamNames.join(', ') || 'My Team', users: [] })
+    }
+
+    const users = await User.find({ _id: { $in: memberIds } })
+      .select('name email role title avatar specialty active receiveLeads isGroupManager groupId isPaused pauseStartDate pauseEndDate pauseReason shiftSchedule createdAt')
+      .sort({ name: 1 })
+      .lean()
+
+    const now = new Date()
+    const enriched = await Promise.all(
+      users.map(async u => {
+        const repOr = [{ 'assignedTo.repId': u._id }, { 'assignedTo.repId': String(u._id) }]
+        const [totalAssigned, activeCount, contactedCount] = await Promise.all([
+          Lead.countDocuments({ assignmentStatus: 'ASSIGNED', $or: repOr }),
+          Lead.countDocuments({
+            assignmentStatus: 'ASSIGNED',
+            $or: repOr,
+            leadStatus: { $nin: ['CONVERTED BUSINESS', 'ONBOARDED BUSINESS', 'LOST', 'NON PROSPECT'] },
+            isDropped: { $ne: true },
+            isCompleted: { $ne: true },
+            isCycleEnded: { $ne: true },
+          }),
+          Lead.countDocuments({ assignmentStatus: 'ASSIGNED', $or: repOr, status: 'Contacted' }),
+        ])
+
+        const scheduledActive =
+          Boolean(u.pauseStartDate) &&
+          new Date(u.pauseStartDate) <= now &&
+          (!u.pauseEndDate || new Date(u.pauseEndDate) >= now)
+        const effectivePaused = Boolean(u.isPaused) || scheduledActive
+
+        return {
+          id: u._id.toString(),
+          name: u.name,
+          email: u.email,
+          role: u.role,
+          title: u.title || 'Admissions Counselor',
+          avatar: u.avatar || (u.name || 'C').slice(0, 2).toUpperCase(),
+          specialty: u.specialty || 'Admissions',
+          active: u.active !== false,
+          receiveLeads: u.receiveLeads !== false,
+          isGroupManager: Boolean(u.isGroupManager),
+          isSelf: u._id.toString() === callerId,
+          isPaused: Boolean(u.isPaused),
+          effectivePaused,
+          pauseStartDate: u.pauseStartDate || null,
+          pauseEndDate: u.pauseEndDate || null,
+          pauseReason: u.pauseReason || '',
+          shiftSchedule: u.shiftSchedule || null,
+          totalAssigned,
+          activeCount,
+          contactedCount,
+          contactRate: totalAssigned > 0 ? Math.round((contactedCount / totalAssigned) * 100) : 0,
+        }
+      })
+    )
+
+    res.status(200).json({
+      success: true,
+      teamName: teamNames.join(', ') || 'My Team',
+      users: enriched,
+    })
   } catch (error) {
     res.status(500).json({ success: false, message: error.message })
   }

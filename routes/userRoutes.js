@@ -15,6 +15,7 @@ import {
   updateUserShiftSchedule,
   registerFcmToken,
   removeFcmToken,
+  getMyTeamUsers,
 } from '../controllers/userController.js'
 
 import { requireAuth, requireAdmin, requireAdminOrManager } from '../middleware/authMiddleware.js'
@@ -25,7 +26,9 @@ const router = express.Router()
 router.post('/fcm-token', requireAuth, registerFcmToken)
 router.delete('/fcm-token', requireAuth, removeFcmToken)
 
-// Shift schedule endpoints accessible by Admin and Group Managers
+// Shift schedule & team management endpoints accessible by Admin and Group Managers
+router.get('/my-team', requireAdminOrManager, getMyTeamUsers)
+router.get('/:id/history', requireAdminOrManager, getUserHistory)
 router.get('/team-shifts', requireAdminOrManager, getTeamShifts)
 router.patch('/shift-routing', requireAdminOrManager, updateShiftRoutingToggle)
 router.patch('/:id/shift', requireAdminOrManager, updateUserShiftSchedule)
@@ -33,7 +36,6 @@ router.patch('/:id/shift', requireAdminOrManager, updateUserShiftSchedule)
 router.use(requireAdmin)
 
 router.get('/', getAllUsers)
-router.get('/:id/history', getUserHistory)
 router.post('/', createUser)
 router.put('/:id', updateUser)
 router.patch('/:id', updateUser)

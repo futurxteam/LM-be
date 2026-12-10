@@ -4,16 +4,28 @@ const leadManagementRequestSchema = new mongoose.Schema(
   {
     requestType: {
       type: String,
-      enum: ['DUPLICATE_UPDATE', 'DUPLICATE_DELETE', 'STATUS_CHANGE'],
+      enum: ['DUPLICATE_UPDATE', 'DUPLICATE_DELETE', 'STATUS_CHANGE', 'USER_PAUSE', 'USER_RESUME'],
       required: true,
       index: true,
     },
     leadId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'Lead',
-      required: true,
+      required: false,
+      default: null,
       index: true,
     },
+    // For USER_PAUSE / USER_RESUME (Manager requesting Admin permission to pause/resume a team counselor)
+    targetUserId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+      index: true,
+    },
+    targetUserName: { type: String, default: '' },
+    targetUserEmail: { type: String, default: '' },
+    pauseStartDate: { type: Date, default: null },
+    pauseEndDate: { type: Date, default: null },
     leadName: { type: String, default: '' },
     leadPhone: { type: String, default: '' },
     currentStatus: { type: String, default: '' },

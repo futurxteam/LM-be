@@ -1001,7 +1001,54 @@ export const reviewLeadManagementRequest = async (req, res) => {
       return res.status(200).json({ success: true, message: 'Request rejected.', request: reqDoc })
     }
 
-    // Approve -> Execute the requested action on the Lead
+    // Approve -> Execute the requested action
+    if (reqDoc.requestType === 'USER_PAUSE' || reqDoc.requestType === 'USER_RESUME') {
+      const targetUser = await User.findById(reqDoc.targetUserId)
+      if (!targetUser) {
+        reqDoc.status = 'REJECTED'
+        reqDoc.reviewNote = 'Counselor account no longer exists.'
+        reqDoc.reviewedBy = { userId: actor.userId, name: actor.name, reviewedAt: new Date() }
+        await reqDoc.save()
+        return res.status(404).json({ success: false, message: 'Counselor account no longer exists.' })
+      }
+      if (reqDoc.requestType === 'USER_PAUSE') {
+        targetUser.isPaused = !reqDoc.pauseStartDate || new Date(reqDoc.pauseStartDate) <= new Date()
+        targetUser.pauseStartDate = reqDoc.pauseStartDate || null
+        targetUser.pauseEndDate = reqDoc.pauseEndDate || null
+        targetUser.pauseReason = reqDoc.reason || `Paused by Admin (requested by ${reqDoc.requestedBy?.name || 'Manager'})`
+      } else {
+        targetUser.isPaused = false
+        targetUser.pauseStartDate = null
+        targetUser.pauseEndDate = null
+        targetUser.pauseReason = ''
+      }
+      await targetUser.save()
+
+      reqDoc.status = 'APPROVED'
+      reqDoc.reviewNote = String(reviewNote || '').trim()
+      reqDoc.reviewedBy = { userId: actor.userId, name: actor.name, reviewedAt: new Date() }
+      await reqDoc.save()
+
+      if (reqDoc.requestedBy?.userId) {
+        notifyAppPushEvent(
+          'leadMgmtReviewed',
+          { leadName: reqDoc.targetUserName },
+          {
+            targetUserIds: [reqDoc.requestedBy.userId],
+            title: `Counselor ${reqDoc.requestType === 'USER_PAUSE' ? 'Pause' : 'Resume'} Approved`,
+            body: `${actor.name} approved your request to ${reqDoc.requestType === 'USER_PAUSE' ? 'pause' : 'resume'} ${reqDoc.targetUserName}.`,
+            route: '/team-management',
+          }
+        ).catch(() => {})
+      }
+
+      return res.status(200).json({
+        success: true,
+        message: `${reqDoc.targetUserName} ${reqDoc.requestType === 'USER_PAUSE' ? 'paused' : 'resumed'} successfully.`,
+        request: reqDoc,
+      })
+    }
+
     const lead = await Lead.findById(reqDoc.leadId)
     if (!lead) {
       reqDoc.status = 'REJECTED'
@@ -1054,6 +1101,78 @@ export const reviewLeadManagementRequest = async (req, res) => {
       success: true,
       message: 'Request approved and applied successfully.',
       request: reqDoc,
+    })
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message })
+  }
+}
+
+// -------------------------------------------------------------
+// POST /api/lead-management/user-pause-request
+// Manager requests Admin approval to Pause or Resume a team counselor
+// -------------------------------------------------------------
+export const handleUserPauseRequest = async (req, res) => {
+  try {
+    const { targetUserId, action = 'pause', pauseStartDate = null, pauseEndDate = null, reason = '' } = req.body || {}
+    if (!targetUserId || !mongoose.Types.ObjectId.isValid(targetUserId)) {
+      return res.status(400).json({ success: false, message: 'Valid counselor ID is required.' })
+    }
+    if (!['pause', 'resume'].includes(action)) {
+      return res.status(400).json({ success: false, message: 'Action must be pause or resume.' })
+    }
+    if (!String(reason || '').trim()) {
+      return res.status(400).json({ success: false, message: 'Please provide a reason for Admin approval.' })
+    }
+
+    const targetUser = await User.findById(targetUserId)
+    if (!targetUser) {
+      return res.status(404).json({ success: false, message: 'Counselor not found.' })
+    }
+
+    const allowedRepIds = await getManagerAllowedRepIds(req.user)
+    if (allowedRepIds && !allowedRepIds.includes(String(targetUser._id))) {
+      return res.status(403).json({ success: false, message: 'You can only request pause/resume for your own team members.' })
+    }
+
+    const actor = {
+      userId: String(req.user?._id || req.user?.id || ''),
+      name: req.user?.name || 'Manager',
+      role: req.user?.role || 'manager',
+    }
+
+    const parsedStart = pauseStartDate ? new Date(pauseStartDate) : null
+    const parsedEnd = pauseEndDate ? new Date(pauseEndDate) : null
+
+    const reqDoc = await LeadManagementRequest.create({
+      requestType: action === 'pause' ? 'USER_PAUSE' : 'USER_RESUME',
+      leadId: null,
+      leadName: targetUser.name,
+      leadPhone: targetUser.email,
+      targetUserId: targetUser._id,
+      targetUserName: targetUser.name,
+      targetUserEmail: targetUser.email,
+      pauseStartDate: parsedStart && !Number.isNaN(parsedStart.getTime()) ? parsedStart : null,
+      pauseEndDate: parsedEnd && !Number.isNaN(parsedEnd.getTime()) ? parsedEnd : null,
+      reason: String(reason).trim(),
+      requestedBy: { userId: actor.userId, name: actor.name, role: 'manager' },
+      status: 'PENDING',
+    })
+
+    notifyAppPushEvent(
+      'leadMgmtRequested',
+      { leadName: targetUser.name },
+      {
+        notifyAdmins: true,
+        title: `Counselor ${action === 'pause' ? 'Pause' : 'Resume'} Request`,
+        body: `${actor.name} requested to ${action} ${targetUser.name} • ${String(reason).trim()}`,
+        route: '/lead-management',
+      }
+    ).catch(() => {})
+
+    return res.status(201).json({
+      success: true,
+      request: reqDoc,
+      message: `${action === 'pause' ? 'Pause' : 'Resume'} request for ${targetUser.name} sent to Admin for approval.`,
     })
   } catch (error) {
     res.status(500).json({ success: false, message: error.message })
