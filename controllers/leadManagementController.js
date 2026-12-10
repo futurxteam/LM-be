@@ -7,6 +7,7 @@ import { deriveHeatTierFromStatus } from '../models/CrmSettings.js'
 import { normalizePhone } from '../utils/leadUtils.js'
 import { sanitizePhone } from '../utils/leadParser.js'
 import { allocateLead } from '../services/allocationService.js'
+import { notifyAppPushEvent } from '../services/pushNotificationService.js'
 
 const VALID_LEAD_STATUSES = [
   'NEW LEAD',
@@ -755,6 +756,17 @@ export const handleDuplicateAction = async (req, res) => {
       status: 'PENDING',
     })
 
+    notifyAppPushEvent(
+      'leadMgmtRequested',
+      { leadName: lead.fullName },
+      {
+        notifyAdmins: true,
+        title: `Duplicate ${action === 'delete' ? 'Removal' : 'Edit'} Request`,
+        body: `${actor.name} requested ${action} on ${lead.fullName} (${lead.phone}).`,
+        route: '/lead-management',
+      }
+    ).catch(() => {})
+
     return res.status(201).json({
       success: true,
       executed: false,
@@ -873,6 +885,17 @@ export const handleForceStatusChange = async (req, res) => {
       status: 'PENDING',
     })
 
+    notifyAppPushEvent(
+      'leadMgmtRequested',
+      { leadName: lead.fullName },
+      {
+        notifyAdmins: true,
+        title: 'Status Change Approval Request',
+        body: `${actor.name} requested ${lead.fullName}: ${lead.leadStatus} → ${cleanStatus}.`,
+        route: '/lead-management',
+      }
+    ).catch(() => {})
+
     return res.status(201).json({
       success: true,
       executed: false,
@@ -963,6 +986,18 @@ export const reviewLeadManagementRequest = async (req, res) => {
       reqDoc.reviewNote = String(reviewNote || '').trim()
       reqDoc.reviewedBy = { userId: actor.userId, name: actor.name, reviewedAt: new Date() }
       await reqDoc.save()
+      if (reqDoc.requestedBy?.userId) {
+        notifyAppPushEvent(
+          'leadMgmtReviewed',
+          { leadName: reqDoc.leadName },
+          {
+            targetUserIds: [reqDoc.requestedBy.userId],
+            title: 'Lead Management Request Rejected',
+            body: `Your request for ${reqDoc.leadName} was rejected by ${actor.name}.`,
+            route: '/lead-management',
+          }
+        ).catch(() => {})
+      }
       return res.status(200).json({ success: true, message: 'Request rejected.', request: reqDoc })
     }
 
@@ -1001,6 +1036,19 @@ export const reviewLeadManagementRequest = async (req, res) => {
     reqDoc.reviewNote = String(reviewNote || '').trim()
     reqDoc.reviewedBy = { userId: actor.userId, name: actor.name, reviewedAt: new Date() }
     await reqDoc.save()
+
+    if (reqDoc.requestedBy?.userId) {
+      notifyAppPushEvent(
+        'leadMgmtReviewed',
+        { leadName: reqDoc.leadName },
+        {
+          targetUserIds: [reqDoc.requestedBy.userId],
+          title: 'Lead Management Request Approved',
+          body: `Your request for ${reqDoc.leadName} was approved and applied by ${actor.name}.`,
+          route: '/lead-management',
+        }
+      ).catch(() => {})
+    }
 
     return res.status(200).json({
       success: true,

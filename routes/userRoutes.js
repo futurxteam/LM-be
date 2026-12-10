@@ -13,11 +13,17 @@ import {
   getTeamShifts,
   updateShiftRoutingToggle,
   updateUserShiftSchedule,
+  registerFcmToken,
+  removeFcmToken,
 } from '../controllers/userController.js'
 
-import { requireAdmin, requireAdminOrManager } from '../middleware/authMiddleware.js'
+import { requireAuth, requireAdmin, requireAdminOrManager } from '../middleware/authMiddleware.js'
 
 const router = express.Router()
+
+// FCM device push token endpoints (any logged-in user on Android APK)
+router.post('/fcm-token', requireAuth, registerFcmToken)
+router.delete('/fcm-token', requireAuth, removeFcmToken)
 
 // Shift schedule endpoints accessible by Admin and Group Managers
 router.get('/team-shifts', requireAdminOrManager, getTeamShifts)

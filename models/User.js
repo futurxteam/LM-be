@@ -62,6 +62,13 @@ const userSchema = new mongoose.Schema(
       discountDecision: { type: Boolean, default: true },
       businessMilestone: { type: Boolean, default: true },
     },
+    fcmTokens: [
+      {
+        token: { type: String, required: true, trim: true },
+        platform: { type: String, default: 'android' },
+        updatedAt: { type: Date, default: Date.now },
+      },
+    ],
   },
   { timestamps: true }
 )

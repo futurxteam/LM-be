@@ -3,6 +3,7 @@ import crypto from 'crypto'
 import mongoose from 'mongoose'
 import User from '../models/User.js'
 import { getOrCreateCrmSettings, DEFAULT_TELEGRAM_TEMPLATES } from '../models/CrmSettings.js'
+import { notifyAppPushEvent } from './pushNotificationService.js'
 
 const EVENT_TO_USER_PREF = {
   newLead: 'newLead',
@@ -160,6 +161,10 @@ export function formatMoneyIN(num) {
  */
 export async function notifyTelegramEvent(eventKey, variables = {}, options = {}) {
   try {
+    // Mirror every CRM notification event to native Android APK push notifications (FCM)
+    // regardless of whether Telegram is enabled or linked for that user.
+    notifyAppPushEvent(eventKey, variables, options).catch(() => {})
+
     const token = getTelegramBotToken()
     if (!token) return { sent: 0, skipped: true }
 

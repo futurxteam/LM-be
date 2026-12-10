@@ -1229,3 +1229,53 @@ export const updateUserShiftSchedule = async (req, res) => {
   }
 }
 
+// POST /api/users/fcm-token - Register device FCM token for Android APK push notifications
+export const registerFcmToken = async (req, res) => {
+  try {
+    const userId = req.user?._id || req.user?.id
+    const token = String(req.body?.token || '').trim()
+    const platform = String(req.body?.platform || 'android').trim()
+    if (!userId || !token) {
+      return res.status(400).json({ success: false, message: 'FCM token is required.' })
+    }
+
+    // Ensure this device token belongs only to the currently logged-in user
+    await User.updateMany(
+      { _id: { $ne: userId }, 'fcmTokens.token': token },
+      { $pull: { fcmTokens: { token } } }
+    )
+
+    const user = await User.findById(userId)
+    if (!user) return res.status(404).json({ success: false, message: 'User not found.' })
+
+    user.fcmTokens = (user.fcmTokens || []).filter(t => t.token !== token)
+    user.fcmTokens.push({ token, platform, updatedAt: new Date() })
+    if (user.fcmTokens.length > 5) {
+      user.fcmTokens = user.fcmTokens.slice(-5)
+    }
+    await user.save()
+
+    res.status(200).json({ success: true, message: 'Push notification token registered.' })
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message })
+  }
+}
+
+// DELETE /api/users/fcm-token - Remove device FCM token on logout
+export const removeFcmToken = async (req, res) => {
+  try {
+    const userId = req.user?._id || req.user?.id
+    const token = String(req.body?.token || '').trim()
+    if (!userId || !token) {
+      return res.status(200).json({ success: true })
+    }
+    await User.updateOne(
+      { _id: userId },
+      { $pull: { fcmTokens: { token } } }
+    )
+    res.status(200).json({ success: true, message: 'Push notification token removed.' })
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message })
+  }
+}
+
