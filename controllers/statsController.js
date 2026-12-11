@@ -620,7 +620,7 @@ export const getStats = async (req, res) => {
  * - Group Manager: scoped strictly to their managed group(s) and team members
  */
 async function resolveManagerReportScope(reqUser) {
-  const isAdmin = reqUser?.role === 'admin'
+  const isAdmin = reqUser?.role === 'admin' || reqUser?.role === 'marketing'
   const isManager = !isAdmin && (reqUser?.role === 'manager' || Boolean(reqUser?.isGroupManager))
   const callerId = String(reqUser?.id || reqUser?._id || '')
 

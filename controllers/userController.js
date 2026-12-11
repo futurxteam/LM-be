@@ -115,7 +115,7 @@ export const getAllUsers = async (req, res) => {
     } else if (status === 'disabled' || status === 'inactive') {
       filterConditions.push({ active: false })
     }
-    if (role === 'sales' || role === 'admin') {
+    if (role === 'sales' || role === 'admin' || role === 'marketing') {
       filterConditions.push({ role })
     }
     if (search && String(search).trim()) {
@@ -472,9 +472,17 @@ export const createUser = async (req, res) => {
       return res.status(400).json({ success: false, message: 'A user with this email already exists' })
     }
 
-    const assignedRole = role === 'admin' ? 'admin' : 'sales'
-    const assignedTitle = title?.trim() || (assignedRole === 'admin' ? 'System Administrator' : 'Admissions Counselor')
-    const assignedSpecialty = specialty?.trim() || 'Healthcare Admissions'
+    const assignedRole =
+      role === 'admin' ? 'admin' : role === 'marketing' ? 'marketing' : 'sales'
+    const assignedTitle =
+      title?.trim() ||
+      (assignedRole === 'admin'
+        ? 'System Administrator'
+        : assignedRole === 'marketing'
+          ? 'Marketing Executive'
+          : 'Admissions Counselor')
+    const assignedSpecialty =
+      specialty?.trim() || (assignedRole === 'marketing' ? 'Marketing Analytics' : 'Healthcare Admissions')
     const avatar = generateAvatar(name.trim())
     const cleanChatId = String(telegramChatId || '').trim()
 
@@ -488,6 +496,8 @@ export const createUser = async (req, res) => {
       avatar,
       active: active !== false,
       disabledAt: active === false ? new Date() : null,
+      receiveLeads: assignedRole === 'marketing' ? false : true,
+      isGroupManager: false,
       telegramChatId: cleanChatId,
       telegramNotificationsEnabled: Boolean(telegramNotificationsEnabled && cleanChatId),
       telegramPreferences: normalizeUserTelegramPrefs(telegramPreferences),
@@ -495,9 +505,16 @@ export const createUser = async (req, res) => {
 
     await newUser.save()
 
+    const roleLabel =
+      assignedRole === 'admin'
+        ? 'Administrator'
+        : assignedRole === 'marketing'
+          ? 'Marketing'
+          : 'Sales Advisor'
+
     res.status(201).json({
       success: true,
-      message: `User ${newUser.name} created successfully as ${assignedRole === 'admin' ? 'Administrator' : 'Sales Advisor'}`,
+      message: `User ${newUser.name} created successfully as ${roleLabel}`,
       user: {
         id: newUser._id.toString(),
         name: newUser.name,
@@ -583,7 +600,11 @@ export const updateUser = async (req, res) => {
     }
 
     if (role) {
-      user.role = role === 'admin' ? 'admin' : 'sales'
+      user.role = role === 'admin' ? 'admin' : role === 'marketing' ? 'marketing' : 'sales'
+      if (user.role === 'marketing') {
+        user.receiveLeads = false
+        user.isGroupManager = false
+      }
     }
 
     if (title !== undefined) {
