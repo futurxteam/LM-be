@@ -1250,17 +1250,8 @@ export const getFrdReports = async (req, res) => {
       source = 'All',
     } = req.query
 
-    // Resolve date window
-    let startDateObj = null
-    let endDateObj = null
-    if (period === 'current_month') {
-      const now = new Date()
-      startDateObj = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0)
-      endDateObj = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999)
-    } else if (period === 'custom' && (fromDate || toDate)) {
-      if (fromDate) startDateObj = new Date(`${fromDate}T00:00:00.000`)
-      if (toDate) endDateObj = new Date(`${toDate}T23:59:59.999`)
-    }
+    // Resolve date window (IST-consistent)
+    const { start: startDateObj, end: endDateObj } = resolveReportDateWindow(period, fromDate, toDate)
 
     const [allSalesRepsRaw, allCounselorGroupsRaw] = await Promise.all([
       User.find({ role: { $in: ['sales', 'manager'] }, receiveLeads: { $ne: false } }).sort({ active: -1, name: 1 }).lean(),
@@ -1606,20 +1597,8 @@ export const getDiscountReport = async (req, res) => {
       programName = 'All',
     } = req.query
 
-    // Resolve date window
-    let startDateObj = null
-    let endDateObj = null
-    const now = new Date()
-    if (period === 'current_month') {
-      startDateObj = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0)
-      endDateObj = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999)
-    } else if (period === 'last_month') {
-      startDateObj = new Date(now.getFullYear(), now.getMonth() - 1, 1, 0, 0, 0, 0)
-      endDateObj = new Date(now.getFullYear(), now.getMonth(), 0, 23, 59, 59, 999)
-    } else if (period === 'custom' && (fromDate || toDate)) {
-      if (fromDate) startDateObj = new Date(`${fromDate}T00:00:00.000`)
-      if (toDate) endDateObj = new Date(`${toDate}T23:59:59.999`)
-    }
+    // Resolve date window (IST-consistent)
+    const { start: startDateObj, end: endDateObj } = resolveReportDateWindow(period, fromDate, toDate)
 
     const [allRepsRaw, allGroupsRaw] = await Promise.all([
       User.find({ role: { $in: ['sales', 'manager', 'admin'] } }).sort({ name: 1 }).lean(),
@@ -1987,24 +1966,8 @@ export const getResponseSlaReport = async (req, res) => {
     const pageNum = Math.max(1, parseInt(page, 10) || 1)
     const limitNum = Math.min(100, Math.max(1, parseInt(limit, 10) || 30))
 
-    // Resolve date window
-    let startDateObj = null
-    let endDateObj = null
-    const now = new Date()
-    if (period === 'today') {
-      startDateObj = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0)
-      endDateObj = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999)
-    } else if (period === 'week') {
-      const diff = (now.getDay() + 6) % 7
-      startDateObj = new Date(now.getFullYear(), now.getMonth(), now.getDate() - diff, 0, 0, 0, 0)
-      endDateObj = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999)
-    } else if (period === 'current_month') {
-      startDateObj = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0)
-      endDateObj = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999)
-    } else if (period === 'custom' && (fromDate || toDate)) {
-      if (fromDate) startDateObj = new Date(`${fromDate}T00:00:00.000`)
-      if (toDate) endDateObj = new Date(`${toDate}T23:59:59.999`)
-    }
+    // Resolve date window (IST-consistent)
+    const { start: startDateObj, end: endDateObj } = resolveReportDateWindow(period, fromDate, toDate)
 
     const [allRepsRaw, allGroupsRaw] = await Promise.all([
       User.find({ role: { $in: ['sales', 'manager'] }, receiveLeads: { $ne: false } })
@@ -2221,27 +2184,32 @@ export const getResponseSlaReport = async (req, res) => {
  * Helper to resolve date range window for Demographics & Overtime Reports
  */
 function resolveReportDateWindow(period = 'till_date', fromDate = '', toDate = '') {
+  const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000
   const now = new Date()
+  const istNow = new Date(now.getTime() + IST_OFFSET_MS)
+  const y = istNow.getUTCFullYear()
+  const m = istNow.getUTCMonth()
+  const d = istNow.getUTCDate()
   let start = null
   let end = null
 
   if (period === 'today') {
-    start = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0)
-    end = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999)
+    start = new Date(Date.UTC(y, m, d, 0, 0, 0, 0) - IST_OFFSET_MS)
+    end = new Date(Date.UTC(y, m, d, 23, 59, 59, 999) - IST_OFFSET_MS)
   } else if (period === 'this_week' || period === 'week') {
-    const day = now.getDay()
+    const day = istNow.getUTCDay()
     const diff = day === 0 ? 6 : day - 1
-    start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - diff, 0, 0, 0, 0)
-    end = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999)
+    start = new Date(Date.UTC(y, m, d - diff, 0, 0, 0, 0) - IST_OFFSET_MS)
+    end = new Date(Date.UTC(y, m, d, 23, 59, 59, 999) - IST_OFFSET_MS)
   } else if (period === 'current_month') {
-    start = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0)
-    end = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999)
+    start = new Date(Date.UTC(y, m, 1, 0, 0, 0, 0) - IST_OFFSET_MS)
+    end = new Date(Date.UTC(y, m + 1, 0, 23, 59, 59, 999) - IST_OFFSET_MS)
   } else if (period === 'last_month') {
-    start = new Date(now.getFullYear(), now.getMonth() - 1, 1, 0, 0, 0, 0)
-    end = new Date(now.getFullYear(), now.getMonth(), 0, 23, 59, 59, 999)
-  } else if (period === 'custom') {
-    if (fromDate) start = new Date(`${fromDate}T00:00:00.000Z`)
-    if (toDate) end = new Date(`${toDate}T23:59:59.999Z`)
+    start = new Date(Date.UTC(y, m - 1, 1, 0, 0, 0, 0) - IST_OFFSET_MS)
+    end = new Date(Date.UTC(y, m, 0, 23, 59, 59, 999) - IST_OFFSET_MS)
+  } else if (period === 'custom' && (fromDate || toDate)) {
+    if (fromDate) start = new Date(`${fromDate}T00:00:00.000+05:30`)
+    if (toDate) end = new Date(`${toDate}T23:59:59.999+05:30`)
   }
   return { start, end }
 }

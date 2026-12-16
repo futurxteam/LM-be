@@ -31,6 +31,25 @@ export function resolveIncentiveDateWindow({ period = 'current_month', month = '
   const istNow = new Date(now.getTime() + IST_OFFSET_MS)
   const istYear = istNow.getUTCFullYear()
   const istMonth = istNow.getUTCMonth() // 0-indexed
+  const istDay = istNow.getUTCDate()
+
+  if (period === 'today') {
+    const start = new Date(Date.UTC(istYear, istMonth, istDay, 0, 0, 0, 0) - IST_OFFSET_MS)
+    const end = new Date(Date.UTC(istYear, istMonth, istDay, 23, 59, 59, 999) - IST_OFFSET_MS)
+    const todayLabel = new Date(Date.UTC(istYear, istMonth, istDay, 12)).toLocaleDateString('en-IN', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+    })
+    return {
+      period: 'today',
+      start,
+      end,
+      label: `Today (${todayLabel})`,
+      daysLeftInMonth: getDaysLeftInIstMonth(istYear, istMonth, istDay),
+      monthKey: `${istYear}-${String(istMonth + 1).padStart(2, '0')}`,
+    }
+  }
 
   if (period === 'till_date' || period === 'till_now') {
     return {
