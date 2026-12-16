@@ -91,7 +91,7 @@ export const login = async (req, res) => {
         role: user.role,
       },
       getJwtSecret(),
-      { expiresIn: '7d' }
+      { expiresIn: '365d' }
     )
 
     return res.status(200).json({
