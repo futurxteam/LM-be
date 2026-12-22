@@ -617,6 +617,7 @@ export const saveSelectedForms = async (req, res) => {
     }
 
     const existingFormsMap = new Map((config.selectedForms || []).map(f => [String(f.formId), f]))
+    const isMarketingCaller = req.user?.role === 'marketing'
     const activeSalesUsers = await User.find({ role: 'sales', active: { $ne: false } })
       .select('_id')
       .lean()
@@ -648,6 +649,22 @@ export const saveSelectedForms = async (req, res) => {
 
       const isRouteToPool = Boolean(f.routeToPool)
 
+      // Marketing users have NO assignment authority: preserve existing routing fields untouched
+      const finalAssignedGroupId = isMarketingCaller
+        ? existing?.assignedGroupId || null
+        : isRouteToPool
+          ? null
+          : f.assignedGroupId || null
+      const finalAssignedCounselorIds = isMarketingCaller
+        ? existing?.assignedCounselorIds || []
+        : isRouteToPool
+          ? []
+          : cleanAssignedIds
+      const finalRouteToPool = isMarketingCaller ? Boolean(existing?.routeToPool) : isRouteToPool
+      const finalRoundRobinIndex = isMarketingCaller
+        ? Number(existing?.roundRobinIndex) || 0
+        : Number(f.roundRobinIndex) || 0
+
       return {
         formId: fid,
         formName: f.formName || 'Lead Form',
@@ -665,10 +682,10 @@ export const saveSelectedForms = async (req, res) => {
         leadsCount: Number(f.leadsCount) || 0,
         activatedAt: activatedAt || now,
         lastSyncAt: existing?.lastSyncAt,
-        assignedGroupId: isRouteToPool ? null : (f.assignedGroupId || null),
-        assignedCounselorIds: isRouteToPool ? [] : cleanAssignedIds,
-        routeToPool: isRouteToPool,
-        roundRobinIndex: Number(f.roundRobinIndex) || 0,
+        assignedGroupId: finalAssignedGroupId,
+        assignedCounselorIds: finalAssignedCounselorIds,
+        routeToPool: finalRouteToPool,
+        roundRobinIndex: finalRoundRobinIndex,
       }
     })
 

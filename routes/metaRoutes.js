@@ -15,7 +15,7 @@ import {
   handleMetaWebhookEvent,
   subscribePageToWebhook,
 } from '../controllers/metaWebhookController.js'
-import { requireAdminOrMarketing } from '../middleware/authMiddleware.js'
+import { requireAdmin, requireAdminOrMarketing } from '../middleware/authMiddleware.js'
 
 const router = express.Router()
 
@@ -23,19 +23,20 @@ const router = express.Router()
 router.get('/webhook', verifyMetaWebhook)
 router.post('/webhook', handleMetaWebhookEvent)
 
-// Admin & Marketing Meta Graph API configuration & lead sync endpoints
-router.use(requireAdminOrMarketing)
-router.get('/config', getMetaConfig)
+// Endpoints accessible to Admin & Marketing (Marketing can view forms/leads, enable/disable forms & edit tags, without assignment/sync/credentials authority)
+router.get('/config', requireAdminOrMarketing, getMetaConfig)
+router.post('/fetch-forms', requireAdminOrMarketing, fetchPageForms)
+router.post('/save-forms', requireAdminOrMarketing, saveSelectedForms)
+router.post('/preview-form-leads', requireAdminOrMarketing, previewFormLeads)
+
+// Admin-only mutating / pool-loading / credentials / alerts endpoints
+router.use(requireAdmin)
 router.post('/config', saveMetaConfig)
-router.post('/fetch-forms', fetchPageForms)
-router.post('/save-forms', saveSelectedForms)
 router.post('/sync', syncLeads)
 router.post('/sync-leads', syncLeads) // Alias for convenience
 router.post('/test-telegram', testTelegramAlert)
 router.post('/test-webhook', testWebhookAlert)
-router.post('/preview-form-leads', previewFormLeads)
 router.post('/import-selected-leads', importSelectedLeads)
 router.post('/subscribe-page-webhook', subscribePageToWebhook)
 
 export default router
-
