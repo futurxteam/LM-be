@@ -910,7 +910,7 @@ export const getLeads = async (req, res) => {
             })
           }
         }
-      } else if (callerRole !== 'admin') {
+      } else if (callerRole !== 'admin' && callerRole !== 'marketing') {
         const callerId = String(req.user?._id || req.user?.id || '')
         const isManagerCaller = req.user?.role === 'manager' || Boolean(req.user?.isGroupManager)
         if (isManagerCaller) {
