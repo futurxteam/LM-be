@@ -9,6 +9,7 @@ import { sanitizePhone } from '../utils/leadParser.js'
 import { allocateLead } from '../services/allocationService.js'
 import { notifyAppPushEvent } from '../services/pushNotificationService.js'
 import { recycleNonConnectLeads } from '../services/nonConnectRecycleService.js'
+import { formatIstTime12h, parseIstTime, scheduleNonConnectRecycleCron } from '../services/nonConnectRecycleCron.js'
 
 const VALID_LEAD_STATUSES = [
   'NEW LEAD',
@@ -1448,10 +1449,13 @@ export const getNonConnectRecycleConfig = async (req, res) => {
     ])
 
     const cfg = settings.nonConnectRecycleConfig || {}
+    const cronTimeIst = parseIstTime(cfg.cronTimeIst || '09:00').hhmm
     res.status(200).json({
       success: true,
       config: {
         enabled: Boolean(cfg.enabled),
+        cronTimeIst,
+        cronScheduleLabel: `Daily at ${formatIstTime12h(cronTimeIst)} (Asia/Kolkata)`,
         staleDays: Number(cfg.staleDays) || 7,
         maxCycles: cfg.maxCycles !== undefined ? Number(cfg.maxCycles) : 3,
         afterLimitAction: ['stay_non_connect', 'move_to_lost', 'remove_lead'].includes(cfg.afterLimitAction)
@@ -1459,7 +1463,6 @@ export const getNonConnectRecycleConfig = async (req, res) => {
           : 'stay_non_connect',
         advisorIds: (cfg.advisorIds || []).map(id => String(id)),
         excludePreviousAdvisor: cfg.excludePreviousAdvisor !== false,
-        cronScheduleLabel: 'Daily at 2:00 AM IST (Asia/Kolkata)',
         lastRunAt: cfg.lastRunAt || null,
         lastRunRecycledCount: cfg.lastRunRecycledCount || 0,
         lastRunMode: cfg.lastRunMode || '',
@@ -1484,7 +1487,8 @@ export const getNonConnectRecycleConfig = async (req, res) => {
  */
 export const saveNonConnectRecycleConfig = async (req, res) => {
   try {
-    const { enabled, staleDays, maxCycles, afterLimitAction, advisorIds, excludePreviousAdvisor } = req.body || {}
+    const { enabled, cronTimeIst, staleDays, maxCycles, afterLimitAction, advisorIds, excludePreviousAdvisor } = req.body || {}
+    const parsedTime = parseIstTime(cronTimeIst || '09:00').hhmm
     const parsedDays = Math.min(180, Math.max(1, parseInt(staleDays, 10) || 7))
     const rawMax = parseInt(maxCycles, 10)
     const parsedMaxCycles = Number.isNaN(rawMax) ? 3 : Math.min(50, Math.max(0, rawMax))
@@ -1504,6 +1508,7 @@ export const saveNonConnectRecycleConfig = async (req, res) => {
 
     settings.nonConnectRecycleConfig = {
       enabled: Boolean(enabled),
+      cronTimeIst: parsedTime,
       staleDays: parsedDays,
       maxCycles: parsedMaxCycles,
       afterLimitAction: parsedAction,
@@ -1516,14 +1521,17 @@ export const saveNonConnectRecycleConfig = async (req, res) => {
     }
 
     await settings.save()
+    scheduleNonConnectRecycleCron(parsedTime)
 
+    const timeLabel = formatIstTime12h(parsedTime)
     res.status(200).json({
       success: true,
-      message: `Non-Connect Recycle settings saved (${settings.nonConnectRecycleConfig.enabled ? `Auto-Cron ON • ${parsedDays}d @ 2:00 AM IST` : 'Auto-Cron OFF'}).`,
+      message: `Non-Connect Recycle settings saved (${settings.nonConnectRecycleConfig.enabled ? `Auto-Cron ON • ${parsedDays}d @ ${timeLabel}` : 'Auto-Cron OFF'}).`,
       config: {
         ...settings.nonConnectRecycleConfig.toObject?.() ?? settings.nonConnectRecycleConfig,
+        cronTimeIst: parsedTime,
         advisorIds: cleanAdvisorIds.map(id => id.toString()),
-        cronScheduleLabel: 'Daily at 2:00 AM IST (Asia/Kolkata)',
+        cronScheduleLabel: `Daily at ${timeLabel} (Asia/Kolkata)`,
       },
     })
   } catch (error) {

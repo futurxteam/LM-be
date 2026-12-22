@@ -142,6 +142,7 @@ const crmSettingsSchema = new mongoose.Schema(
     shiftRoutingEnabled: { type: Boolean, default: false },
     nonConnectRecycleConfig: {
       enabled: { type: Boolean, default: false },
+      cronTimeIst: { type: String, default: '09:00', trim: true }, // HH:mm in IST
       staleDays: { type: Number, default: 7, min: 1, max: 180 },
       maxCycles: { type: Number, default: 3, min: 0, max: 50 }, // 0 = Unlimited
       afterLimitAction: {
