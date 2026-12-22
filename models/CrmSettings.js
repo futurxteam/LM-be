@@ -140,6 +140,16 @@ const crmSettingsSchema = new mongoose.Schema(
     allowAdminBusinessFieldException: { type: Boolean, default: true },
     allowSalesFinancialEdit: { type: Boolean, default: true },
     shiftRoutingEnabled: { type: Boolean, default: false },
+    nonConnectRecycleConfig: {
+      enabled: { type: Boolean, default: false },
+      staleDays: { type: Number, default: 7, min: 1, max: 180 },
+      advisorIds: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
+      excludePreviousAdvisor: { type: Boolean, default: true },
+      lastRunAt: { type: Date, default: null },
+      lastRunRecycledCount: { type: Number, default: 0 },
+      lastRunMode: { type: String, enum: ['cron', 'manual', ''], default: '' },
+      lastRunMessage: { type: String, default: '' },
+    },
     incentiveSettings: {
       thresholdAmount: { type: Number, default: 10000, min: 0 },
       salesCommissionPct: { type: Number, default: 10, min: 0, max: 100 },

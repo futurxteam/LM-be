@@ -3,11 +3,12 @@ import Lead from '../models/Lead.js'
 import User from '../models/User.js'
 import CounselorGroup from '../models/CounselorGroup.js'
 import LeadManagementRequest from '../models/LeadManagementRequest.js'
-import { deriveHeatTierFromStatus } from '../models/CrmSettings.js'
+import { deriveHeatTierFromStatus, getOrCreateCrmSettings } from '../models/CrmSettings.js'
 import { normalizePhone } from '../utils/leadUtils.js'
 import { sanitizePhone } from '../utils/leadParser.js'
 import { allocateLead } from '../services/allocationService.js'
 import { notifyAppPushEvent } from '../services/pushNotificationService.js'
+import { recycleNonConnectLeads } from '../services/nonConnectRecycleService.js'
 
 const VALID_LEAD_STATUSES = [
   'NEW LEAD',
@@ -412,6 +413,7 @@ async function executeForceStatusChange(
       lead.milestoneHistory.qualifiedAt = now
     }
   }
+  lead.nonConnectEnteredAt = nextStatus === 'NON-CONNECT' ? lead.nonConnectEnteredAt || now : null
 
   // 3. Apply Routing / Assignment Action
   const prevRepId = lead.assignedTo?.repId || null
@@ -1174,6 +1176,363 @@ export const handleUserPauseRequest = async (req, res) => {
       request: reqDoc,
       message: `${action === 'pause' ? 'Pause' : 'Resume'} request for ${targetUser.name} sent to Admin for approval.`,
     })
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message })
+  }
+}
+
+// =====================================================================
+// NON-CONNECT LEAD RECYCLE (Admin Only)
+// =====================================================================
+
+function resolveNonConnectDateRange(datePreset = 'this_month', customFrom = '', customTo = '') {
+  const istOffsetMs = 5.5 * 60 * 60 * 1000
+  const nowIst = new Date(Date.now() + istOffsetMs)
+  const y = nowIst.getUTCFullYear()
+  const m = nowIst.getUTCMonth()
+  const d = nowIst.getUTCDate()
+
+  if (datePreset === 'all') return null
+  if (datePreset === 'today') {
+    const start = new Date(Date.UTC(y, m, d, 0, 0, 0, 0) - istOffsetMs)
+    const end = new Date(Date.UTC(y, m, d, 23, 59, 59, 999) - istOffsetMs)
+    return { start, end }
+  }
+  if (datePreset === 'last_7') {
+    const start = new Date(Date.UTC(y, m, d - 6, 0, 0, 0, 0) - istOffsetMs)
+    const end = new Date(Date.UTC(y, m, d, 23, 59, 59, 999) - istOffsetMs)
+    return { start, end }
+  }
+  if (datePreset === 'last_30') {
+    const start = new Date(Date.UTC(y, m, d - 29, 0, 0, 0, 0) - istOffsetMs)
+    const end = new Date(Date.UTC(y, m, d, 23, 59, 59, 999) - istOffsetMs)
+    return { start, end }
+  }
+  if (datePreset === 'custom' && customFrom && customTo) {
+    const start = new Date(`${customFrom}T00:00:00+05:30`)
+    const end = new Date(`${customTo}T23:59:59.999+05:30`)
+    if (!Number.isNaN(start.getTime()) && !Number.isNaN(end.getTime())) {
+      return { start, end }
+    }
+    return null
+  }
+  // Default: current month (IST)
+  const start = new Date(Date.UTC(y, m, 1, 0, 0, 0, 0) - istOffsetMs)
+  const end = new Date(Date.UTC(y, m + 1, 0, 23, 59, 59, 999) - istOffsetMs)
+  return { start, end }
+}
+
+/**
+ * GET /api/lead-management/non-connect/leads
+ * Lists current NON-CONNECT pool OR leads recycled from NON-CONNECT (Admin view)
+ * Defaults to current month (IST) with All-Leads-style filters.
+ */
+export const getNonConnectLeads = async (req, res) => {
+  try {
+    const {
+      view = 'pool', // 'pool' | 'recycled'
+      datePreset = 'this_month',
+      from = '',
+      to = '',
+      search = '',
+      repId = 'All',
+      qualification = 'All',
+      source = 'All',
+      campaignName = 'All',
+      page = 1,
+      limit = 20,
+    } = req.query
+
+    const settings = await getOrCreateCrmSettings()
+    const staleDays = Math.max(1, Number(settings.nonConnectRecycleConfig?.staleDays ?? 7) || 7)
+    const staleCutoff = new Date(Date.now() - staleDays * 24 * 60 * 60 * 1000)
+
+    const conditions = []
+    if (view === 'recycled') {
+      conditions.push({ recycledFromNonConnect: true })
+    } else {
+      conditions.push({
+        leadStatus: 'NON-CONNECT',
+        isCompleted: { $ne: true },
+        isDropped: { $ne: true },
+      })
+    }
+
+    const range = resolveNonConnectDateRange(datePreset, from, to)
+    if (range) {
+      if (view === 'recycled') {
+        conditions.push({ lastNonConnectRecycledAt: { $gte: range.start, $lte: range.end } })
+      } else {
+        conditions.push({
+          $or: [
+            { nonConnectEnteredAt: { $gte: range.start, $lte: range.end } },
+            { nonConnectEnteredAt: null, updatedAt: { $gte: range.start, $lte: range.end } },
+          ],
+        })
+      }
+    }
+
+    if (repId && repId !== 'All') {
+      if (repId === 'UNASSIGNED') {
+        conditions.push({ assignmentStatus: 'UNASSIGNED' })
+      } else {
+        const repOr = [{ 'assignedTo.repId': repId }]
+        if (mongoose.Types.ObjectId.isValid(repId)) {
+          repOr.push({ 'assignedTo.repId': new mongoose.Types.ObjectId(repId) })
+        }
+        conditions.push({ $or: repOr })
+      }
+    }
+
+    if (qualification && qualification !== 'All') {
+      conditions.push({ qualification })
+    }
+
+    if (source && source !== 'All') {
+      conditions.push({ $or: [{ leadSource: source }, { platform: source }] })
+    }
+
+    if (campaignName && campaignName !== 'All') {
+      conditions.push({ campaignName })
+    }
+
+    if (search && String(search).trim()) {
+      const q = String(search).trim()
+      const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      const rx = new RegExp(escaped, 'i')
+      const digits = q.replace(/\D/g, '')
+      const searchOr = [
+        { fullName: rx },
+        { phone: rx },
+        { email: rx },
+        { courseProgram: rx },
+        { district: rx },
+        { preferredLocation: rx },
+        { 'assignedTo.repName': rx },
+        { 'lastNonConnectAdvisor.repName': rx },
+      ]
+      if (digits.length >= 4) {
+        searchOr.push({ normalizedPhone: new RegExp(digits.slice(-10), 'i') })
+      }
+      if (q.length >= 4 && /^[a-f0-9]+$/i.test(q)) {
+        searchOr.push({
+          $expr: {
+            $regexMatch: { input: { $toString: '$_id' }, regex: escaped, options: 'i' },
+          },
+        })
+      }
+      conditions.push({ $or: searchOr })
+    }
+
+    const finalFilter = conditions.length === 1 ? conditions[0] : { $and: conditions }
+    const pageNum = Math.max(1, parseInt(page, 10) || 1)
+    const limitNum = Math.min(100, Math.max(1, parseInt(limit, 10) || 20))
+    const sortField = view === 'recycled' ? { lastNonConnectRecycledAt: -1 } : { nonConnectEnteredAt: -1, updatedAt: -1 }
+
+    const [
+      totalFiltered,
+      rows,
+      totalNonConnectAll,
+      eligibleAutoCount,
+      totalRecycledAll,
+      distinctQualifications,
+      distinctSources,
+      distinctCampaigns,
+    ] = await Promise.all([
+      Lead.countDocuments(finalFilter),
+      Lead.find(finalFilter)
+        .sort(sortField)
+        .skip((pageNum - 1) * limitNum)
+        .limit(limitNum)
+        .lean(),
+      Lead.countDocuments({ leadStatus: 'NON-CONNECT', isCompleted: { $ne: true }, isDropped: { $ne: true } }),
+      Lead.countDocuments({
+        leadStatus: 'NON-CONNECT',
+        isCompleted: { $ne: true },
+        isDropped: { $ne: true },
+        $or: [
+          { nonConnectEnteredAt: { $ne: null, $lte: staleCutoff } },
+          { nonConnectEnteredAt: null, updatedAt: { $lte: staleCutoff } },
+        ],
+      }),
+      Lead.countDocuments({ recycledFromNonConnect: true }),
+      Lead.distinct('qualification', {
+        $or: [{ leadStatus: 'NON-CONNECT' }, { recycledFromNonConnect: true }],
+      }),
+      Lead.distinct('leadSource', {
+        $or: [{ leadStatus: 'NON-CONNECT' }, { recycledFromNonConnect: true }],
+      }),
+      Lead.distinct('campaignName', {
+        $or: [{ leadStatus: 'NON-CONNECT' }, { recycledFromNonConnect: true }],
+      }),
+    ])
+
+    const nowMs = Date.now()
+    const formatted = rows.map(l => {
+      const base = formatLeadSummary(l)
+      const enteredAt = l.nonConnectEnteredAt || l.updatedAt || l.createdAt
+      const daysInNonConnect = enteredAt
+        ? Math.max(0, Math.floor((nowMs - new Date(enteredAt).getTime()) / (24 * 60 * 60 * 1000)))
+        : 0
+      return {
+        ...base,
+        qualification: l.qualification || '',
+        leadSource: l.leadSource || l.platform || '',
+        campaignName: l.campaignName || '',
+        nonConnectEnteredAt: enteredAt,
+        daysInNonConnect,
+        isStaleEligible: l.leadStatus === 'NON-CONNECT' && enteredAt && new Date(enteredAt) <= staleCutoff,
+        nonConnectRecycleCount: l.nonConnectRecycleCount || 0,
+        recycledFromNonConnect: Boolean(l.recycledFromNonConnect),
+        lastNonConnectRecycledAt: l.lastNonConnectRecycledAt || null,
+        lastNonConnectAdvisor: l.lastNonConnectAdvisor || null,
+      }
+    })
+
+    res.status(200).json({
+      success: true,
+      leads: formatted,
+      pagination: {
+        page: pageNum,
+        limit: limitNum,
+        total: totalFiltered,
+        totalPages: Math.max(1, Math.ceil(totalFiltered / limitNum)),
+      },
+      summary: {
+        totalNonConnectAll,
+        eligibleAutoCount,
+        totalRecycledAll,
+        staleDays,
+      },
+      filterOptions: {
+        qualifications: distinctQualifications.filter(Boolean).sort(),
+        sources: distinctSources.filter(Boolean).sort(),
+        campaigns: distinctCampaigns.filter(Boolean).sort(),
+      },
+    })
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message })
+  }
+}
+
+/**
+ * GET /api/lead-management/non-connect/config
+ */
+export const getNonConnectRecycleConfig = async (req, res) => {
+  try {
+    const [settings, activeAdvisors] = await Promise.all([
+      getOrCreateCrmSettings(),
+      User.find({
+        active: { $ne: false },
+        role: { $in: ['sales', 'manager'] },
+        receiveLeads: { $ne: false },
+      })
+        .select('_id name email title role paused pauseSchedule')
+        .sort({ name: 1 })
+        .lean(),
+    ])
+
+    const cfg = settings.nonConnectRecycleConfig || {}
+    res.status(200).json({
+      success: true,
+      config: {
+        enabled: Boolean(cfg.enabled),
+        staleDays: Number(cfg.staleDays) || 7,
+        advisorIds: (cfg.advisorIds || []).map(id => String(id)),
+        excludePreviousAdvisor: cfg.excludePreviousAdvisor !== false,
+        cronScheduleLabel: 'Daily at 2:00 AM IST (Asia/Kolkata)',
+        lastRunAt: cfg.lastRunAt || null,
+        lastRunRecycledCount: cfg.lastRunRecycledCount || 0,
+        lastRunMode: cfg.lastRunMode || '',
+        lastRunMessage: cfg.lastRunMessage || '',
+      },
+      activeAdvisors: activeAdvisors.map(u => ({
+        id: u._id.toString(),
+        name: u.name,
+        email: u.email,
+        title: u.title || 'Admissions Counselor',
+        role: u.role,
+        paused: Boolean(u.paused),
+      })),
+    })
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message })
+  }
+}
+
+/**
+ * PUT /api/lead-management/non-connect/config
+ */
+export const saveNonConnectRecycleConfig = async (req, res) => {
+  try {
+    const { enabled, staleDays, advisorIds, excludePreviousAdvisor } = req.body || {}
+    const parsedDays = Math.min(180, Math.max(1, parseInt(staleDays, 10) || 7))
+
+    const cleanAdvisorIds = Array.isArray(advisorIds)
+      ? advisorIds
+          .map(id => String(id || '').trim())
+          .filter(id => mongoose.Types.ObjectId.isValid(id))
+          .map(id => new mongoose.Types.ObjectId(id))
+      : []
+
+    const settings = await getOrCreateCrmSettings()
+    const prev = settings.nonConnectRecycleConfig || {}
+
+    settings.nonConnectRecycleConfig = {
+      enabled: Boolean(enabled),
+      staleDays: parsedDays,
+      advisorIds: cleanAdvisorIds,
+      excludePreviousAdvisor: excludePreviousAdvisor !== false,
+      lastRunAt: prev.lastRunAt || null,
+      lastRunRecycledCount: prev.lastRunRecycledCount || 0,
+      lastRunMode: prev.lastRunMode || '',
+      lastRunMessage: prev.lastRunMessage || '',
+    }
+
+    await settings.save()
+
+    res.status(200).json({
+      success: true,
+      message: `Non-Connect Recycle settings saved (${settings.nonConnectRecycleConfig.enabled ? `Auto-Cron ON • ${parsedDays}d @ 2:00 AM IST` : 'Auto-Cron OFF'}).`,
+      config: {
+        ...settings.nonConnectRecycleConfig.toObject?.() ?? settings.nonConnectRecycleConfig,
+        advisorIds: cleanAdvisorIds.map(id => id.toString()),
+        cronScheduleLabel: 'Daily at 2:00 AM IST (Asia/Kolkata)',
+      },
+    })
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message })
+  }
+}
+
+/**
+ * POST /api/lead-management/non-connect/recycle
+ */
+export const triggerNonConnectRecycle = async (req, res) => {
+  try {
+    const { leadIds = null, runAutoRule = true, staleDaysOverride = null, advisorIdsOverride = null } =
+      req.body || {}
+
+    const actor = {
+      userId: String(req.user?._id || req.user?.id || ''),
+      name: req.user?.name || 'Admin',
+      role: req.user?.role || 'admin',
+    }
+
+    const result = await recycleNonConnectLeads({
+      leadIds,
+      runAutoRule,
+      staleDaysOverride,
+      advisorIdsOverride,
+      actor,
+      mode: 'manual',
+    })
+
+    if (!result.success) {
+      return res.status(400).json(result)
+    }
+
+    res.status(200).json(result)
   } catch (error) {
     res.status(500).json({ success: false, message: error.message })
   }

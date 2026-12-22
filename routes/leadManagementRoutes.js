@@ -8,6 +8,10 @@ import {
   getPendingLeadManagementCount,
   reviewLeadManagementRequest,
   handleUserPauseRequest,
+  getNonConnectLeads,
+  getNonConnectRecycleConfig,
+  saveNonConnectRecycleConfig,
+  triggerNonConnectRecycle,
 } from '../controllers/leadManagementController.js'
 import { requireAdmin, requireAdminOrManager, requireAuth } from '../middleware/authMiddleware.js'
 
@@ -25,5 +29,10 @@ router.get('/requests', getLeadManagementRequests)
 router.get('/requests/pending-count', getPendingLeadManagementCount)
 router.post('/requests/:id/review', requireAdmin, reviewLeadManagementRequest)
 
-export default router
+// Non-Connect Lead Recycle (Admin only)
+router.get('/non-connect/leads', requireAdmin, getNonConnectLeads)
+router.get('/non-connect/config', requireAdmin, getNonConnectRecycleConfig)
+router.put('/non-connect/config', requireAdmin, saveNonConnectRecycleConfig)
+router.post('/non-connect/recycle', requireAdmin, triggerNonConnectRecycle)
 
+export default router

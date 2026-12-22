@@ -82,17 +82,35 @@ function sanitizeLeadForRole(leadDoc, role) {
   obj.id = obj._id ? obj._id.toString() : obj.id
   obj.leadStatus = obj.leadStatus || 'NEW LEAD'
   if (role !== 'admin') {
+    const currentCycle = obj.cycleNumber || 1
+    const wasRecycledFromNonConnect = Boolean(obj.recycledFromNonConnect)
     delete obj.heatTier
     delete obj.lostCycleCount
     delete obj.canRecycle
     delete obj.cycleEndReason
+    delete obj.nonConnectEnteredAt
+    delete obj.nonConnectRecycleCount
+    delete obj.recycledFromNonConnect
+    delete obj.lastNonConnectRecycledAt
+    delete obj.lastNonConnectAdvisor
+    delete obj.ownershipHistory
+
     if (Array.isArray(obj.steps)) {
-      obj.steps = obj.steps.map(s => {
-        const copy = { ...s }
-        delete copy.heatTier
-        delete copy.cycleNumber
-        return copy
-      })
+      obj.steps = obj.steps
+        .filter(s => {
+          if (s.selectedCategory === 'non_connect_recycled') return false
+          if (wasRecycledFromNonConnect && (s.cycleNumber || 1) < currentCycle) return false
+          return true
+        })
+        .map(s => {
+          const copy = { ...s }
+          delete copy.heatTier
+          delete copy.cycleNumber
+          return copy
+        })
+    }
+    if (wasRecycledFromNonConnect && Array.isArray(obj.notes)) {
+      obj.notes = obj.notes.filter(n => !String(n?.text || '').startsWith('Non-Connect Recycled'))
     }
   }
   return obj
@@ -109,7 +127,8 @@ function countCurrentCycleInteractions(lead) {
     s =>
       (s.cycleNumber || 1) === currentCycle &&
       s.selectedCategory !== 'admin_recycled' &&
-      s.selectedCategory !== 'auto_recycled'
+      s.selectedCategory !== 'auto_recycled' &&
+      s.selectedCategory !== 'non_connect_recycled'
   )
   if (cycleSteps.length > 0) return cycleSteps.length
   // Legacy fallback: only applies to cycle #1 leads created before steps[] existed
@@ -705,6 +724,7 @@ export async function applyLifecycleUpdate(lead, payload, actor, settings) {
     lead.canRecycle = false
     lead.isDropped = false
     lead.isCompleted = false
+    lead.nonConnectEnteredAt = lead.nonConnectEnteredAt || new Date()
   } else {
     // NEW LEAD, HOT, WARM, COLD, QUALIFIED BUSINESS -> active
     lead.isCycleEnded = false
@@ -712,6 +732,7 @@ export async function applyLifecycleUpdate(lead, payload, actor, settings) {
     lead.canRecycle = false
     lead.isDropped = false
     lead.isCompleted = false
+    lead.nonConnectEnteredAt = null
   }
 
   // Legacy boolean overrides if caller did not pass categoryKey / leadStatus

@@ -272,6 +272,16 @@ const leadSchema = new mongoose.Schema(
     droppedReason: { type: String, default: '' },
     completedAt: { type: Date, default: null },
 
+    // Non-Connect Recycle Tracking (Admin audit & stale-days calculation)
+    nonConnectEnteredAt: { type: Date, default: null, index: true },
+    nonConnectRecycleCount: { type: Number, default: 0, index: true },
+    recycledFromNonConnect: { type: Boolean, default: false, index: true },
+    lastNonConnectRecycledAt: { type: Date, default: null },
+    lastNonConnectAdvisor: {
+      repId: { type: mongoose.Schema.Types.Mixed, default: null },
+      repName: { type: String, default: '' },
+    },
+
     // Step-by-Step Progression, Financial Audit, Ownership Audit & Notes
     steps: [stepSchema],
     financialHistory: [financialAuditSchema],

@@ -22,6 +22,7 @@ import publicFormRoutes from './routes/publicFormRoutes.js'
 import leadManagementRoutes from './routes/leadManagementRoutes.js'
 import { attachUser } from './middleware/authMiddleware.js'
 import { startMetaCron } from './services/metaCron.js'
+import { startNonConnectRecycleCron } from './services/nonConnectRecycleCron.js'
 
 const app = express()
 const PORT = dbConfig.port || process.env.PORT || 5000
@@ -29,6 +30,7 @@ const PORT = dbConfig.port || process.env.PORT || 5000
 // Connect to MongoDB & Start Background Services
 connectDB().then(() => {
   startMetaCron()
+  startNonConnectRecycleCron()
 }).catch(err => {
   console.error('Failed to connect to DB:', err.message)
 })
