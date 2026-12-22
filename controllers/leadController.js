@@ -874,8 +874,8 @@ export const getLeads = async (req, res) => {
     const callerRole = req.user?.role || 'sales'
     const andConditions = []
 
-    // Remove LOST leads from Sales Rep active queue & Team view (Admin sees them in Lost Business & Master list)
-    if (callerRole !== 'admin') {
+    // Remove LOST leads from Sales Rep active queue & Team view (Admin & Marketing see them in Lost / Master list)
+    if (callerRole !== 'admin' && callerRole !== 'marketing') {
       andConditions.push({ leadStatus: { $ne: 'LOST' } })
     }
 

@@ -15,7 +15,7 @@ import {
   handleMetaWebhookEvent,
   subscribePageToWebhook,
 } from '../controllers/metaWebhookController.js'
-import { requireAdmin } from '../middleware/authMiddleware.js'
+import { requireAdminOrMarketing } from '../middleware/authMiddleware.js'
 
 const router = express.Router()
 
@@ -23,8 +23,8 @@ const router = express.Router()
 router.get('/webhook', verifyMetaWebhook)
 router.post('/webhook', handleMetaWebhookEvent)
 
-// Admin-only Meta Graph API configuration & lead sync endpoints
-router.use(requireAdmin)
+// Admin & Marketing Meta Graph API configuration & lead sync endpoints
+router.use(requireAdminOrMarketing)
 router.get('/config', getMetaConfig)
 router.post('/config', saveMetaConfig)
 router.post('/fetch-forms', fetchPageForms)

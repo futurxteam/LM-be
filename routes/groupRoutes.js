@@ -6,16 +6,13 @@ import {
   deleteGroup,
 } from '../controllers/groupController.js'
 
-import { requireAdmin } from '../middleware/authMiddleware.js'
+import { requireAdmin, requireAdminOrMarketing } from '../middleware/authMiddleware.js'
 
 const router = express.Router()
 
-router.use(requireAdmin)
-
-router.get('/', getAllGroups)
-router.post('/', createGroup)
-router.put('/:id', updateGroup)
-router.delete('/:id', deleteGroup)
+router.get('/', requireAdminOrMarketing, getAllGroups)
+router.post('/', requireAdmin, createGroup)
+router.put('/:id', requireAdmin, updateGroup)
+router.delete('/:id', requireAdmin, deleteGroup)
 
 export default router
-

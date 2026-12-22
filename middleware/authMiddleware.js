@@ -141,6 +141,23 @@ export function requireAdminOrManager(req, res, next) {
   return next()
 }
 
+export function requireAdminOrMarketing(req, res, next) {
+  if (!req.user) {
+    return res.status(401).json({
+      success: false,
+      code: req.authError?.code || 'UNAUTHORIZED',
+      message: req.authError?.message || 'Authentication required. Please log in again.',
+    })
+  }
+  if (req.user.role !== 'admin' && req.user.role !== 'marketing') {
+    return res.status(403).json({
+      success: false,
+      message: 'Administrator or Marketing privileges required.',
+    })
+  }
+  return next()
+}
+
 export function requireAdminManagerOrMarketing(req, res, next) {
   if (!req.user) {
     return res.status(401).json({
