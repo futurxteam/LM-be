@@ -88,6 +88,10 @@ export async function recycleNonConnectLeads({
   const settings = await getOrCreateCrmSettings()
   const cfg = settings.nonConnectRecycleConfig || {}
   const staleDays = Math.max(1, Number(staleDaysOverride ?? cfg.staleDays ?? 7) || 7)
+  const maxCycles = Math.max(0, Number(cfg.maxCycles ?? 3))
+  const afterLimitAction = ['stay_non_connect', 'move_to_lost', 'remove_lead'].includes(cfg.afterLimitAction)
+    ? cfg.afterLimitAction
+    : 'stay_non_connect'
   const excludePrevious = cfg.excludePreviousAdvisor !== false
 
   const targetAdvisorIds = Array.isArray(advisorIdsOverride)
@@ -151,9 +155,63 @@ export async function recycleNonConnectLeads({
   const recycledResults = []
   const assignedPerAdvisor = new Map()
   let monotonicTurnOffset = 0
+  let skippedLimitCount = 0
+  let movedToLostCount = 0
+  let removedCount = 0
 
   for (const lead of candidates) {
     const now = new Date()
+    const currentRecycleCount = Number(lead.nonConnectRecycleCount) || 0
+
+    // Enforce cycle limit: after maxCycles is reached, do NOT recycle
+    if (maxCycles > 0 && currentRecycleCount >= maxCycles) {
+      if (afterLimitAction === 'move_to_lost') {
+        lead.leadStatus = 'LOST'
+        lead.status = 'Contacted'
+        lead.subStatus = 'Max Non-Connect Cycles Reached (Lost)'
+        lead.lostReason = `Max Non-Connect recycle cycles (${maxCycles}) reached`
+        lead.isCycleEnded = true
+        lead.cycleEndReason = 'MAX_LOST_REACHED'
+        lead.canRecycle = false
+        lead.nonConnectEnteredAt = null
+        lead.steps = lead.steps || []
+        lead.steps.push({
+          stepNumber: lead.steps.length + 1,
+          cycleNumber: lead.cycleNumber || 1,
+          previousStatus: 'NON-CONNECT',
+          newStatus: 'LOST',
+          selectedCategory: 'non_connect_limit_lost',
+          selectedCategoryLabel: `Moved to Lost (Max Non-Connect Limit ${maxCycles} Reached)`,
+          heatTier: 'COLD',
+          note: `Reached max Non-Connect recycle limit (${currentRecycleCount}/${maxCycles}); moved to LOST.`,
+          lostReason: lead.lostReason,
+          callbackAt: null,
+          updatedBy: {
+            userId: actor.userId || 'system',
+            name: actor.name || 'System',
+            role: actor.role || 'system',
+          },
+          timestamp: now,
+        })
+        lead.notes = lead.notes || []
+        lead.notes.unshift({
+          text: `Non-Connect Cycle Limit (${maxCycles}) Reached → Moved to LOST`,
+          author: actor.name || 'Non-Connect Recycle',
+          status: 'Contacted',
+          subStatus: 'LOST',
+          timestamp: now,
+        })
+        await lead.save()
+        movedToLostCount += 1
+      } else if (afterLimitAction === 'remove_lead') {
+        await Lead.deleteOne({ _id: lead._id })
+        removedCount += 1
+      } else {
+        skippedLimitCount += 1
+      }
+      continue
+    }
+
     const prevRepId = lead.assignedTo?.repId ? String(lead.assignedTo.repId) : null
     const prevRepName = lead.assignedTo?.repName || 'Unassigned'
 
@@ -281,7 +339,15 @@ export async function recycleNonConnectLeads({
     ).catch(() => {})
   }
 
-  const summaryMsg = `Recycled ${recycledResults.length} Non-Connect lead(s) across ${assignedPerAdvisor.size} active advisor(s).`
+  const extraParts = []
+  if (movedToLostCount > 0) extraParts.push(`${movedToLostCount} moved to Lost`)
+  if (removedCount > 0) extraParts.push(`${removedCount} removed`)
+  if (skippedLimitCount > 0) extraParts.push(`${skippedLimitCount} stayed in Non-Connect (cycle limit reached)`)
+
+  const summaryMsg =
+    `Recycled ${recycledResults.length} Non-Connect lead(s) across ${assignedPerAdvisor.size} active advisor(s)` +
+    (extraParts.length > 0 ? ` • ${extraParts.join(', ')}` : '') +
+    '.'
   settings.nonConnectRecycleConfig = {
     ...cfg,
     lastRunAt: new Date(),
@@ -294,6 +360,9 @@ export async function recycleNonConnectLeads({
   return {
     success: true,
     recycledCount: recycledResults.length,
+    movedToLostCount,
+    removedCount,
+    skippedLimitCount,
     advisorsUsed: assignedPerAdvisor.size,
     message: summaryMsg,
     leads: recycledResults,

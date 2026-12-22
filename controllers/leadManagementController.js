@@ -1244,7 +1244,12 @@ export const getNonConnectLeads = async (req, res) => {
     } = req.query
 
     const settings = await getOrCreateCrmSettings()
-    const staleDays = Math.max(1, Number(settings.nonConnectRecycleConfig?.staleDays ?? 7) || 7)
+    const cfg = settings.nonConnectRecycleConfig || {}
+    const staleDays = Math.max(1, Number(cfg.staleDays ?? 7) || 7)
+    const maxCycles = Math.max(0, Number(cfg.maxCycles ?? 3))
+    const afterLimitAction = ['stay_non_connect', 'move_to_lost', 'remove_lead'].includes(cfg.afterLimitAction)
+      ? cfg.afterLimitAction
+      : 'stay_non_connect'
     const staleCutoff = new Date(Date.now() - staleDays * 24 * 60 * 60 * 1000)
 
     const conditions = []
@@ -1350,6 +1355,7 @@ export const getNonConnectLeads = async (req, res) => {
         leadStatus: 'NON-CONNECT',
         isCompleted: { $ne: true },
         isDropped: { $ne: true },
+        ...(maxCycles > 0 ? { nonConnectRecycleCount: { $lt: maxCycles } } : {}),
         $or: [
           { nonConnectEnteredAt: { $ne: null, $lte: staleCutoff } },
           { nonConnectEnteredAt: null, updatedAt: { $lte: staleCutoff } },
@@ -1374,6 +1380,8 @@ export const getNonConnectLeads = async (req, res) => {
       const daysInNonConnect = enteredAt
         ? Math.max(0, Math.floor((nowMs - new Date(enteredAt).getTime()) / (24 * 60 * 60 * 1000)))
         : 0
+      const recycleCnt = l.nonConnectRecycleCount || 0
+      const isLimitReached = maxCycles > 0 && recycleCnt >= maxCycles
       return {
         ...base,
         qualification: l.qualification || '',
@@ -1381,8 +1389,13 @@ export const getNonConnectLeads = async (req, res) => {
         campaignName: l.campaignName || '',
         nonConnectEnteredAt: enteredAt,
         daysInNonConnect,
-        isStaleEligible: l.leadStatus === 'NON-CONNECT' && enteredAt && new Date(enteredAt) <= staleCutoff,
-        nonConnectRecycleCount: l.nonConnectRecycleCount || 0,
+        isLimitReached,
+        isStaleEligible:
+          l.leadStatus === 'NON-CONNECT' &&
+          !isLimitReached &&
+          enteredAt &&
+          new Date(enteredAt) <= staleCutoff,
+        nonConnectRecycleCount: recycleCnt,
         recycledFromNonConnect: Boolean(l.recycledFromNonConnect),
         lastNonConnectRecycledAt: l.lastNonConnectRecycledAt || null,
         lastNonConnectAdvisor: l.lastNonConnectAdvisor || null,
@@ -1403,6 +1416,8 @@ export const getNonConnectLeads = async (req, res) => {
         eligibleAutoCount,
         totalRecycledAll,
         staleDays,
+        maxCycles,
+        afterLimitAction,
       },
       filterOptions: {
         qualifications: distinctQualifications.filter(Boolean).sort(),
@@ -1438,6 +1453,10 @@ export const getNonConnectRecycleConfig = async (req, res) => {
       config: {
         enabled: Boolean(cfg.enabled),
         staleDays: Number(cfg.staleDays) || 7,
+        maxCycles: cfg.maxCycles !== undefined ? Number(cfg.maxCycles) : 3,
+        afterLimitAction: ['stay_non_connect', 'move_to_lost', 'remove_lead'].includes(cfg.afterLimitAction)
+          ? cfg.afterLimitAction
+          : 'stay_non_connect',
         advisorIds: (cfg.advisorIds || []).map(id => String(id)),
         excludePreviousAdvisor: cfg.excludePreviousAdvisor !== false,
         cronScheduleLabel: 'Daily at 2:00 AM IST (Asia/Kolkata)',
@@ -1465,8 +1484,13 @@ export const getNonConnectRecycleConfig = async (req, res) => {
  */
 export const saveNonConnectRecycleConfig = async (req, res) => {
   try {
-    const { enabled, staleDays, advisorIds, excludePreviousAdvisor } = req.body || {}
+    const { enabled, staleDays, maxCycles, afterLimitAction, advisorIds, excludePreviousAdvisor } = req.body || {}
     const parsedDays = Math.min(180, Math.max(1, parseInt(staleDays, 10) || 7))
+    const rawMax = parseInt(maxCycles, 10)
+    const parsedMaxCycles = Number.isNaN(rawMax) ? 3 : Math.min(50, Math.max(0, rawMax))
+    const parsedAction = ['stay_non_connect', 'move_to_lost', 'remove_lead'].includes(afterLimitAction)
+      ? afterLimitAction
+      : 'stay_non_connect'
 
     const cleanAdvisorIds = Array.isArray(advisorIds)
       ? advisorIds
@@ -1481,6 +1505,8 @@ export const saveNonConnectRecycleConfig = async (req, res) => {
     settings.nonConnectRecycleConfig = {
       enabled: Boolean(enabled),
       staleDays: parsedDays,
+      maxCycles: parsedMaxCycles,
+      afterLimitAction: parsedAction,
       advisorIds: cleanAdvisorIds,
       excludePreviousAdvisor: excludePreviousAdvisor !== false,
       lastRunAt: prev.lastRunAt || null,

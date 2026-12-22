@@ -143,6 +143,12 @@ const crmSettingsSchema = new mongoose.Schema(
     nonConnectRecycleConfig: {
       enabled: { type: Boolean, default: false },
       staleDays: { type: Number, default: 7, min: 1, max: 180 },
+      maxCycles: { type: Number, default: 3, min: 0, max: 50 }, // 0 = Unlimited
+      afterLimitAction: {
+        type: String,
+        enum: ['stay_non_connect', 'move_to_lost', 'remove_lead'],
+        default: 'stay_non_connect',
+      },
       advisorIds: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
       excludePreviousAdvisor: { type: Boolean, default: true },
       lastRunAt: { type: Date, default: null },
